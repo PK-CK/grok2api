@@ -217,6 +217,32 @@ type CredentialSeed struct {
 	WebBirthDateSetAt       *time.Time
 }
 
+// BuildExchangeInput 描述一次独立于已存账号的 Grok Web SSO -> Grok Build 令牌交换。
+type BuildExchangeInput struct {
+	// SSOToken 为 grok.com 的 sso Cookie 值，允许携带 "sso=" 前缀或整串 Cookie。
+	SSOToken string
+	// CloudflareCookies 为可选的 Cloudflare 校验 Cookie 串。
+	CloudflareCookies string
+	// Affinity 决定出口节点的粘滞身份，留空时由 SSO 派生匿名身份。
+	Affinity string
+	// Name 仅用于生成默认账号名。
+	Name string
+}
+
+// BuildExchangeResult 为交换成功后的 Grok Build OAuth 凭据。
+type BuildExchangeResult struct {
+	AccessToken  string
+	RefreshToken string
+	IDToken      string
+	ExpiresAt    time.Time
+	ClientID     string
+	Scope        string
+	Name         string
+	Email        string
+	UserID       string
+	TeamID       string
+}
+
 type QuotaSnapshot struct {
 	Tier     account.WebTier
 	Windows  []account.QuotaWindow
@@ -356,6 +382,12 @@ type AccountIdentityAdapter interface {
 type BuildCredentialConverter interface {
 	Adapter
 	ConvertToBuild(ctx context.Context, credential account.Credential) (CredentialSeed, error)
+}
+
+// WebSSOBuildExchanger 在不依赖已入库账号的前提下，用原始 SSO 换取 Build OAuth 凭据。
+type WebSSOBuildExchanger interface {
+	Adapter
+	ExchangeSSOForBuild(ctx context.Context, input BuildExchangeInput) (BuildExchangeResult, error)
 }
 
 type QuotaAdapter interface {
@@ -714,6 +746,16 @@ func (r *Registry) BuildConverter(value account.Provider) (BuildCredentialConver
 		return nil, false
 	}
 	result, ok := adapter.(BuildCredentialConverter)
+	return result, ok
+}
+
+// SSOBuildExchanger 返回支持原始 SSO 直接换取 Build 凭据的 Provider 适配器。
+func (r *Registry) SSOBuildExchanger(value account.Provider) (WebSSOBuildExchanger, bool) {
+	adapter, ok := r.Get(value)
+	if !ok {
+		return nil, false
+	}
+	result, ok := adapter.(WebSSOBuildExchanger)
 	return result, ok
 }
 

@@ -42,6 +42,25 @@ type ssoBuildFlow struct {
 	cookies   map[string]string
 }
 
+// ExchangeSSOForBuild 在不依赖已入库账号的前提下完成 xAI Device OAuth，返回 Build 令牌。
+// 供外部项目在注册拿到 sso/sso-rw 后直接换取 Grok Build OAuth 凭据。
+func (a *Adapter) ExchangeSSOForBuild(ctx context.Context, input provider.BuildExchangeInput) (provider.BuildExchangeResult, error) {
+	token := normalizeSSOToken(input.SSOToken)
+	if token == "" {
+		return provider.BuildExchangeResult{}, provider.ErrUnauthorized
+	}
+	affinity := strings.TrimSpace(input.Affinity)
+	if affinity == "" {
+		affinity = "sso-build:" + security.HashToken(token)
+	}
+	lease, err := a.egress.Acquire(ctx, egressdomain.ScopeWeb, affinity)
+	if err != nil {
+		return provider.BuildExchangeResult{}, err
+	}
+	defer lease.Release()
+	return a.exchangeWithLease(ctx, lease, token, input.CloudflareCookies, input.Name)
+}
+
 func (a *Adapter) ConvertToBuild(ctx context.Context, credential accountdomain.Credential) (provider.CredentialSeed, error) {
 	if credential.Provider != accountdomain.ProviderWeb || credential.AuthType != accountdomain.AuthTypeSSO {
 		return provider.CredentialSeed{}, fmt.Errorf("仅 Grok Web SSO 账号支持转换")
@@ -59,40 +78,80 @@ func (a *Adapter) ConvertToBuild(ctx context.Context, credential accountdomain.C
 		return provider.CredentialSeed{}, err
 	}
 	defer lease.Release()
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	flow := &ssoBuildFlow{
-		client: lease, userAgent: lease.UserAgent,
-		cookies: map[string]string{"sso": token, "sso-rw": token},
-	}
-	seed, err := flow.convert(requestCtx, credential)
+	result, err := a.exchangeWithLease(ctx, lease, token, "", credential.Name)
 	if err != nil {
-		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, conversionStatus(err), err)
 		return provider.CredentialSeed{}, err
 	}
-	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, http.StatusOK, nil)
-	return seed, nil
+	return buildSeedFromExchange(result), nil
 }
 
-func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Credential) (provider.CredentialSeed, error) {
+// exchangeWithLease 在给定出口租约上执行完整 Device OAuth，并统一上报出口健康度。
+func (a *Adapter) exchangeWithLease(ctx context.Context, lease *infraegress.Lease, token, cloudflareCookies, name string) (provider.BuildExchangeResult, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cookies := map[string]string{"sso": token, "sso-rw": token}
+	for key, value := range parseCookieHeader(cloudflareCookies) {
+		if key != "sso" && key != "sso-rw" {
+			cookies[key] = value
+		}
+	}
+	flow := &ssoBuildFlow{client: lease, userAgent: lease.UserAgent, cookies: cookies}
+	result, err := flow.exchange(requestCtx, name)
+	if err != nil {
+		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, conversionStatus(err), err)
+		return provider.BuildExchangeResult{}, err
+	}
+	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, http.StatusOK, nil)
+	return result, nil
+}
+
+// buildSeedFromExchange 将交换结果转换为账号入库所需的凭据种子。
+func buildSeedFromExchange(r provider.BuildExchangeResult) provider.CredentialSeed {
+	return provider.CredentialSeed{
+		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth,
+		Name: r.Name, Email: r.Email, UserID: r.UserID, TeamID: r.TeamID,
+		SourceKey: "sso-build:" + security.HashToken(r.AccessToken), OIDCClientID: r.ClientID,
+		AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, ExpiresAt: r.ExpiresAt,
+	}
+}
+
+// parseCookieHeader 解析 "a=1; b=2" 形式的 Cookie 串，忽略无法解析的片段。
+func parseCookieHeader(value string) map[string]string {
+	result := make(map[string]string)
+	for _, part := range strings.Split(value, ";") {
+		name, content, found := strings.Cut(strings.TrimSpace(part), "=")
+		name = strings.TrimSpace(name)
+		if !found || name == "" {
+			continue
+		}
+		content = strings.TrimSpace(content)
+		if strings.ContainsAny(name+content, "\r\n\x00") {
+			continue
+		}
+		result[name] = content
+	}
+	return result
+}
+
+func (f *ssoBuildFlow) exchange(ctx context.Context, fallbackName string) (provider.BuildExchangeResult, error) {
 	status, finalURL, _, err := f.do(ctx, http.MethodGet, ssoAccountsURL, nil)
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	if status == http.StatusUnauthorized || strings.Contains(finalURL, "sign-in") || strings.Contains(finalURL, "sign-up") {
-		return provider.CredentialSeed{}, provider.ErrUnauthorized
+		return provider.BuildExchangeResult{}, provider.ErrUnauthorized
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("校验 Grok Web SSO 失败: %w", conversionHTTPError{status: status})
+		return provider.BuildExchangeResult{}, fmt.Errorf("校验 Grok Web SSO 失败: %w", conversionHTTPError{status: status})
 	}
 
 	form := url.Values{"client_id": {ssoBuildClientID}, "scope": {ssoBuildScope}}
 	status, _, body, err := f.do(ctx, http.MethodPost, ssoDeviceURL, form)
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	if status < 200 || status >= 300 {
-		return provider.CredentialSeed{}, fmt.Errorf("xAI Device Flow 启动失败: %w", conversionHTTPError{status: status})
+		return provider.BuildExchangeResult{}, fmt.Errorf("xAI Device Flow 启动失败: %w", conversionHTTPError{status: status})
 	}
 	var device struct {
 		DeviceCode              string `json:"device_code"`
@@ -102,10 +161,10 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 		ExpiresIn               int    `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &device); err != nil {
-		return provider.CredentialSeed{}, fmt.Errorf("解析 xAI Device Flow: %w", err)
+		return provider.BuildExchangeResult{}, fmt.Errorf("解析 xAI Device Flow: %w", err)
 	}
 	if device.DeviceCode == "" || device.UserCode == "" || !safeXAIURL(device.VerificationURIComplete) {
-		return provider.CredentialSeed{}, fmt.Errorf("xAI Device Flow 返回字段不完整")
+		return provider.BuildExchangeResult{}, fmt.Errorf("xAI Device Flow 返回字段不完整")
 	}
 	if device.Interval <= 0 {
 		device.Interval = 5
@@ -116,51 +175,51 @@ func (f *ssoBuildFlow) convert(ctx context.Context, credential accountdomain.Cre
 
 	status, finalURL, _, err = f.do(ctx, http.MethodGet, device.VerificationURIComplete, nil)
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("打开 Device Flow 验证页失败: %w", conversionHTTPError{status: status})
+		return provider.BuildExchangeResult{}, fmt.Errorf("打开 Device Flow 验证页失败: %w", conversionHTTPError{status: status})
 	}
 	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoVerifyURL, url.Values{"user_code": {device.UserCode}})
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动验证 Device Flow 失败: %w", conversionHTTPError{status: status})
+		return provider.BuildExchangeResult{}, fmt.Errorf("SSO 自动验证 Device Flow 失败: %w", conversionHTTPError{status: status})
 	}
 	if !strings.Contains(finalURL, "consent") {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动验证 Device Flow 失败")
+		return provider.BuildExchangeResult{}, fmt.Errorf("SSO 自动验证 Device Flow 失败")
 	}
 	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoApproveURL, url.Values{
 		"user_code": {device.UserCode}, "action": {"allow"}, "principal_type": {"User"}, "principal_id": {""},
 	})
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	if status < 200 || status >= 400 {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动批准 Device Flow 失败: %w", conversionHTTPError{status: status})
+		return provider.BuildExchangeResult{}, fmt.Errorf("SSO 自动批准 Device Flow 失败: %w", conversionHTTPError{status: status})
 	}
 	if !strings.Contains(finalURL, "done") {
-		return provider.CredentialSeed{}, fmt.Errorf("SSO 自动批准 Device Flow 失败")
+		return provider.BuildExchangeResult{}, fmt.Errorf("SSO 自动批准 Device Flow 失败")
 	}
 
 	token, err := f.pollToken(ctx, device.DeviceCode, time.Duration(device.Interval)*time.Second, time.Duration(device.ExpiresIn)*time.Second)
 	if err != nil {
-		return provider.CredentialSeed{}, err
+		return provider.BuildExchangeResult{}, err
 	}
 	claims := decodeBuildClaims(firstValue(token.IDToken, token.AccessToken))
 	userID := claimString(claims, "sub")
 	email := claimString(claims, "email")
 	teamID := claimString(claims, "team_id")
-	name := strings.TrimSpace(credential.Name)
+	name := strings.TrimSpace(fallbackName)
 	if name == "" {
 		name = "Grok Web account"
 	}
-	return provider.CredentialSeed{
-		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth,
-		Name: firstValue(email, name+" Build", userID, "Grok Build account"), Email: email, UserID: userID, TeamID: teamID,
-		SourceKey: "sso-build:" + security.HashToken(token.AccessToken), OIDCClientID: ssoBuildClientID,
-		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, ExpiresAt: token.ExpiresAt,
+	return provider.BuildExchangeResult{
+		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, IDToken: token.IDToken,
+		ExpiresAt: token.ExpiresAt, ClientID: ssoBuildClientID, Scope: ssoBuildScope,
+		Name:  firstValue(email, name+" Build", userID, "Grok Build account"),
+		Email: email, UserID: userID, TeamID: teamID,
 	}, nil
 }
 

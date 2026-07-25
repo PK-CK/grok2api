@@ -15,6 +15,7 @@ import (
 	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
 	accountsyncapp "github.com/chenyme/grok2api/backend/internal/application/accountsync"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"github.com/chenyme/grok2api/backend/internal/shared/response"
 	"github.com/gin-gonic/gin"
@@ -140,6 +141,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/web/import", h.importWebAuth)
 	router.POST("/accounts/console/import", h.importConsoleAuth)
 	router.POST("/accounts/web/convert-to-build", h.convertWebToBuild)
+	router.POST("/accounts/web/sso-to-build", h.exchangeSSOForBuild)
 	router.POST("/accounts/web/sync-to-console", h.syncWebToConsole)
 	router.POST("/accounts/web/run-scripts", h.runWebAccountScripts)
 	router.POST("/accounts/web/refresh-quotas", h.refreshAllWebQuotas)
@@ -592,6 +594,77 @@ func (h *Handler) pollDevice(c *gin.Context) {
 		status = "syncFailed"
 	}
 	response.Success(c, http.StatusOK, gin.H{"status": status, "account": newAccountResponse(value), "synced": syncResult.Succeeded, "syncFailed": syncResult.Failed})
+}
+
+// ssoBuildExchangeRequest 描述外部项目用原始 SSO 换取 Build 凭据的入参。
+type ssoBuildExchangeRequest struct {
+	SSOToken          string `json:"ssoToken" binding:"required"`
+	CloudflareCookies string `json:"cloudflareCookies"`
+	Affinity          string `json:"affinity"`
+	Name              string `json:"name"`
+	Persist           bool   `json:"persist"`
+}
+
+// ssoBuildCredentialResponse 与 Grok Build 导入文档字段一致，可直接回灌 /accounts/import。
+type ssoBuildCredentialResponse struct {
+	Provider     string `json:"provider"`
+	Name         string `json:"name"`
+	ClientID     string `json:"client_id"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	IDToken      string `json:"id_token,omitempty"`
+	TokenType    string `json:"token_type"`
+	Scope        string `json:"scope,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
+	Email        string `json:"email,omitempty"`
+	UserID       string `json:"user_id,omitempty"`
+	TeamID       string `json:"team_id,omitempty"`
+}
+
+// exchangeSSOForBuild 用 Grok Web SSO 走完 xAI Device OAuth，返回 Build 的 access/refresh token。
+//
+//	@Summary	Grok Web SSO 换取 Grok Build 凭据
+//	@Tags		accounts
+//	@Accept		json
+//	@Produce	json
+//	@Param		payload	body		ssoBuildExchangeRequest	true	"SSO 凭据"
+//	@Success	200		{object}	map[string]any
+//	@Router		/api/admin/v1/accounts/web/sso-to-build [post]
+func (h *Handler) exchangeSSOForBuild(c *gin.Context) {
+	var request ssoBuildExchangeRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidAccountPayload", "请求参数无效")
+		return
+	}
+	result, err := h.service.ExchangeWebSSOForBuild(c.Request.Context(), provider.BuildExchangeInput{
+		SSOToken:          request.SSOToken,
+		CloudflareCookies: request.CloudflareCookies,
+		Affinity:          request.Affinity,
+		Name:              request.Name,
+	}, request.Persist)
+	if err != nil {
+		if errors.Is(err, provider.ErrUnauthorized) {
+			response.Error(c, http.StatusUnauthorized, "webSSORejected", "Grok Web SSO 已失效")
+			return
+		}
+		h.writeServiceError(c, "ssoBuildExchangeFailed", err, http.StatusBadGateway, "Grok Web SSO 换取 Build 凭据失败")
+		return
+	}
+	credential := ssoBuildCredentialResponse{
+		Provider: string(accountdomain.ProviderBuild), Name: result.Credential.Name,
+		ClientID: result.Credential.ClientID, AccessToken: result.Credential.AccessToken,
+		RefreshToken: result.Credential.RefreshToken, IDToken: result.Credential.IDToken,
+		TokenType: "Bearer", Scope: result.Credential.Scope,
+		Email: result.Credential.Email, UserID: result.Credential.UserID, TeamID: result.Credential.TeamID,
+	}
+	if !result.Credential.ExpiresAt.IsZero() {
+		credential.ExpiresAt = result.Credential.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	payload := gin.H{"credential": credential, "persisted": result.AccountID != 0, "created": result.Created}
+	if result.AccountID != 0 {
+		payload["accountId"] = strconv.FormatUint(result.AccountID, 10)
+	}
+	response.Success(c, http.StatusOK, payload)
 }
 
 func (h *Handler) importAuth(c *gin.Context) {

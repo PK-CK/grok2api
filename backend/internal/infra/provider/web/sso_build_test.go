@@ -6,6 +6,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
 type scriptedSSOClient struct {
@@ -45,6 +49,49 @@ func TestSSOBuildFlowFollowsOnlyTrustedXAIHTTPSRedirects(t *testing.T) {
 	flow = &ssoBuildFlow{client: unsafe, userAgent: "test-agent", cookies: map[string]string{"sso": "secret"}}
 	if _, _, _, err := flow.do(context.Background(), http.MethodGet, ssoAccountsURL, nil); err == nil {
 		t.Fatal("unsafe redirect was accepted")
+	}
+}
+
+func TestParseCookieHeaderDropsMalformedPairs(t *testing.T) {
+	parsed := parseCookieHeader("__cf_bm=abc; cf_clearance=xyz ; broken ; =empty; bad=va\nlue")
+	if parsed["__cf_bm"] != "abc" || parsed["cf_clearance"] != "xyz" {
+		t.Fatalf("cookies = %#v", parsed)
+	}
+	if len(parsed) != 2 {
+		t.Fatalf("unexpected cookies retained: %#v", parsed)
+	}
+}
+
+func TestExchangeCookiesNeverOverrideSSO(t *testing.T) {
+	cookies := map[string]string{"sso": "real", "sso-rw": "real"}
+	for key, value := range parseCookieHeader("sso=fake; sso-rw=fake; cf_clearance=keep") {
+		if key != "sso" && key != "sso-rw" {
+			cookies[key] = value
+		}
+	}
+	if cookies["sso"] != "real" || cookies["sso-rw"] != "real" || cookies["cf_clearance"] != "keep" {
+		t.Fatalf("cookies = %#v", cookies)
+	}
+}
+
+func TestBuildSeedFromExchangeMapsCredentialFields(t *testing.T) {
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	seed := buildSeedFromExchange(provider.BuildExchangeResult{
+		AccessToken: "access", RefreshToken: "refresh", ExpiresAt: expiresAt,
+		ClientID: ssoBuildClientID, Name: "user@example.com",
+		Email: "user@example.com", UserID: "sub-1", TeamID: "team-1",
+	})
+	if seed.Provider != account.ProviderBuild || seed.AuthType != account.AuthTypeOAuth {
+		t.Fatalf("seed provider/auth = %s %s", seed.Provider, seed.AuthType)
+	}
+	if seed.AccessToken != "access" || seed.RefreshToken != "refresh" || !seed.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("seed tokens = %#v", seed)
+	}
+	if seed.OIDCClientID != ssoBuildClientID || seed.Email != "user@example.com" || seed.UserID != "sub-1" || seed.TeamID != "team-1" {
+		t.Fatalf("seed identity = %#v", seed)
+	}
+	if !strings.HasPrefix(seed.SourceKey, "sso-build:") || strings.Contains(seed.SourceKey, "access") {
+		t.Fatalf("source key must hash the token: %q", seed.SourceKey)
 	}
 }
 

@@ -1365,6 +1365,46 @@ func (s *Service) convertWebAccountToBuild(ctx context.Context, id uint64, strat
 	return buildAccount.ID, created, false, nil
 }
 
+// SSOBuildExchange 汇总一次 SSO -> Build 交换的结果，AccountID 仅在选择入库时非零。
+type SSOBuildExchange struct {
+	Credential provider.BuildExchangeResult
+	AccountID  uint64
+	Created    bool
+}
+
+// ExchangeWebSSOForBuild 用外部传入的 Grok Web SSO 直接换取 Build OAuth 凭据。
+// persist 为真时同时把凭据落入 Build 账号池，否则仅返回令牌而不留存。
+func (s *Service) ExchangeWebSSOForBuild(ctx context.Context, input provider.BuildExchangeInput, persist bool) (SSOBuildExchange, error) {
+	if strings.TrimSpace(input.SSOToken) == "" {
+		return SSOBuildExchange{}, invalidInput("缺少 Grok Web SSO")
+	}
+	if s.providers == nil {
+		return SSOBuildExchange{}, fmt.Errorf("Provider 注册表未初始化")
+	}
+	exchanger, ok := s.providers.SSOBuildExchanger(accountdomain.ProviderWeb)
+	if !ok {
+		return SSOBuildExchange{}, fmt.Errorf("%w: Grok Web SSO 交换能力未注册", ErrUnsupported)
+	}
+	result, err := exchanger.ExchangeSSOForBuild(ctx, input)
+	if err != nil {
+		return SSOBuildExchange{}, err
+	}
+	if !persist {
+		return SSOBuildExchange{Credential: result}, nil
+	}
+	seed := provider.CredentialSeed{
+		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth,
+		Name: result.Name, Email: result.Email, UserID: result.UserID, TeamID: result.TeamID,
+		SourceKey: "sso-build:" + security.HashToken(result.AccessToken), OIDCClientID: result.ClientID,
+		AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ExpiresAt: result.ExpiresAt,
+	}
+	stored, created, err := s.persistSeed(ctx, seed)
+	if err != nil {
+		return SSOBuildExchange{}, err
+	}
+	return SSOBuildExchange{Credential: result, AccountID: stored.ID, Created: created}, nil
+}
+
 // ExportCredentials 保留 Grok Build 默认导出语义，供旧调用方兼容。
 func (s *Service) ExportCredentials(ctx context.Context) (ExportResult, error) {
 	return s.ExportProviderCredentials(ctx, accountdomain.ProviderBuild)
