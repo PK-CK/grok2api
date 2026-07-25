@@ -30,6 +30,8 @@ const (
 	ssoApproveURL    = "https://auth.x.ai/oauth2/device/approve"
 	ssoTokenURL      = "https://auth.x.ai/oauth2/token"
 	maxAuthBody      = 2 << 20
+	// ssoBuildAffinityPrefix 隔离外部传入的出口粘滞键，使其不与账号自身身份空间冲突。
+	ssoBuildAffinityPrefix = "sso-build-ext:"
 )
 
 type ssoBuildHTTPClient interface {
@@ -49,10 +51,12 @@ func (a *Adapter) ExchangeSSOForBuild(ctx context.Context, input provider.BuildE
 	if token == "" {
 		return provider.BuildExchangeResult{}, provider.ErrUnauthorized
 	}
+	// 出口粘滞键由外部传入，统一收敛到独立命名空间，避免与账号自身的出口身份互相影响。
 	affinity := strings.TrimSpace(input.Affinity)
 	if affinity == "" {
-		affinity = "sso-build:" + security.HashToken(token)
+		affinity = security.HashToken(token)
 	}
+	affinity = ssoBuildAffinityPrefix + affinity
 	lease, err := a.egress.Acquire(ctx, egressdomain.ScopeWeb, affinity)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
@@ -438,4 +442,5 @@ func conversionStatus(err error) int {
 }
 
 var _ provider.BuildCredentialConverter = (*Adapter)(nil)
+var _ provider.WebSSOBuildExchanger = (*Adapter)(nil)
 var _ ssoBuildHTTPClient = (*infraegress.Lease)(nil)

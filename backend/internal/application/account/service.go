@@ -1370,6 +1370,9 @@ type SSOBuildExchange struct {
 	Credential provider.BuildExchangeResult
 	AccountID  uint64
 	Created    bool
+	// PersistErr 在请求入库但落库失败时非空。此时令牌已换出且设备码已消耗，
+	// 凭据仍随 Credential 一并返回，调用方需自行留存，否则只能重跑一次交换。
+	PersistErr error
 }
 
 // ExchangeWebSSOForBuild 用外部传入的 Grok Web SSO 直接换取 Build OAuth 凭据。
@@ -1400,7 +1403,8 @@ func (s *Service) ExchangeWebSSOForBuild(ctx context.Context, input provider.Bui
 	}
 	stored, created, err := s.persistSeed(ctx, seed)
 	if err != nil {
-		return SSOBuildExchange{}, err
+		s.logger.Warn("sso_build_exchange_persist_failed", "user_id", result.UserID, "error", err)
+		return SSOBuildExchange{Credential: result, PersistErr: err}, nil
 	}
 	return SSOBuildExchange{Credential: result, AccountID: stored.ID, Created: created}, nil
 }

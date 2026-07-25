@@ -664,6 +664,10 @@ func (h *Handler) exchangeSSOForBuild(c *gin.Context) {
 	if result.AccountID != 0 {
 		payload["accountId"] = strconv.FormatUint(result.AccountID, 10)
 	}
+	if result.PersistErr != nil {
+		// 令牌已换出但落库失败，凭据照常返回，提示调用方必须自行留存。
+		payload["persistError"] = "凭据入库失败，请自行保存返回的令牌"
+	}
 	response.Success(c, http.StatusOK, payload)
 }
 

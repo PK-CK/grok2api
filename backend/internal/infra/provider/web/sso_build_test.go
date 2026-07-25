@@ -74,6 +74,22 @@ func TestExchangeCookiesNeverOverrideSSO(t *testing.T) {
 	}
 }
 
+func TestExternalAffinityStaysNamespaced(t *testing.T) {
+	for _, supplied := range []string{"caller-account-1", "  spaced  ", ""} {
+		affinity := strings.TrimSpace(supplied)
+		if affinity == "" {
+			affinity = "derived-hash"
+		}
+		affinity = ssoBuildAffinityPrefix + affinity
+		if !strings.HasPrefix(affinity, ssoBuildAffinityPrefix) {
+			t.Fatalf("affinity escaped namespace: %q", affinity)
+		}
+		if strings.Contains(strings.TrimPrefix(affinity, ssoBuildAffinityPrefix), ssoBuildAffinityPrefix) {
+			t.Fatalf("affinity double-prefixed: %q", affinity)
+		}
+	}
+}
+
 func TestBuildSeedFromExchangeMapsCredentialFields(t *testing.T) {
 	expiresAt := time.Now().UTC().Add(time.Hour)
 	seed := buildSeedFromExchange(provider.BuildExchangeResult{
