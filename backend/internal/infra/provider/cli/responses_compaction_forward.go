@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 )
 
@@ -68,7 +69,12 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		resp, reqURL, err := a.doResponseRequest(ctx, upstreamRequest, accessToken, body, base)
+		stage := "compaction"
+		if attempt > 1 {
+			stage = "compaction_retry"
+		}
+		attemptCtx := infraegress.WithPhysicalCallStage(ctx, stage)
+		resp, reqURL, err := a.doResponseRequest(attemptCtx, upstreamRequest, accessToken, body, base)
 		if err != nil {
 			lastErr = err
 			if attempt < maxAttempts && waitGatewayCompactionRetry(ctx, retryDelay) {
@@ -77,6 +83,7 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 			return nil, err
 		}
 
+		var recoveredPrimaryFailure *provider.DiagnosticResponse
 		if strings.EqualFold(base, primaryBase) && shouldProbeXAIInferenceFallback(request.Credential, request.Billing, request.Method, request.Path, resp.StatusCode) {
 			primaryBody, primaryTruncated, readErr := provider.ReadDiagnosticBody(resp.Body)
 			_ = resp.Body.Close()
@@ -84,20 +91,26 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 				return nil, readErr
 			}
 			primaryResp := cloneBufferedResponse(resp, primaryBody, primaryTruncated)
-			fallbackBase := a.fallbackBaseURL()
-			if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
-				fallbackResp, fallbackURL, fallbackErr := a.doResponseRequest(ctx, upstreamRequest, accessToken, body, fallbackBase)
-				if fallbackErr == nil && isHTTPSuccess(fallbackResp.StatusCode) {
-					a.activateBuildAPIFallback(ctx, &request.Credential)
-					resp, reqURL, base = fallbackResp, fallbackURL, fallbackBase
-				} else {
-					if fallbackErr == nil {
-						_ = fallbackResp.Body.Close()
+			if shouldSkipXAIFallback(primaryBody) {
+				resp = primaryResp
+			} else {
+				fallbackBase := a.fallbackBaseURL()
+				if fallbackBase != "" && !strings.EqualFold(fallbackBase, base) {
+					fallbackCtx := infraegress.WithPhysicalCallStage(attemptCtx, "plane_fallback")
+					fallbackResp, fallbackURL, fallbackErr := a.doResponseRequest(fallbackCtx, upstreamRequest, accessToken, body, fallbackBase)
+					if fallbackErr == nil && isHTTPSuccess(fallbackResp.StatusCode) {
+						recoveredPrimaryFailure = bufferedFailureDiagnostic(primaryResp, primaryBody, primaryTruncated)
+						a.activateBuildAPIFallback(ctx, &request.Credential)
+						resp, reqURL, base = fallbackResp, fallbackURL, fallbackBase
+					} else {
+						if fallbackErr == nil {
+							_ = fallbackResp.Body.Close()
+						}
+						resp = primaryResp
 					}
+				} else {
 					resp = primaryResp
 				}
-			} else {
-				resp = primaryResp
 			}
 		}
 
@@ -164,7 +177,8 @@ func (a *Adapter) forwardGatewayCompactionWithPolicy(
 		return &provider.Response{
 			StatusCode: resp.StatusCode, Status: resp.Status, Header: headers,
 			Body: io.NopCloser(bytes.NewReader(converted)), UpstreamURL: reqURL,
-			ModelCatalogChanged: modelCatalogChanged,
+			RecoveredPrimaryFailure: recoveredPrimaryFailure,
+			ModelCatalogChanged:     modelCatalogChanged,
 		}, nil
 	}
 	return nil, lastErr
@@ -398,8 +412,12 @@ func gatewayCompactionHTTPFailure(resp *http.Response, reqURL string, modelCatal
 	if err != nil {
 		return nil, false, err
 	}
-	transient := gatewayCompactionStatusTransient(resp.StatusCode, string(body))
 	headers := resp.Header.Clone()
+	transient := gatewayCompactionStatusTransient(resp.StatusCode, string(body))
+	if strings.EqualFold(strings.TrimSpace(headers.Get("X-Should-Retry")), "false") {
+		transient = false
+	}
+	rateLimit := provider.RateLimitFromResponse(resp.StatusCode, headers, body)
 	headers.Set("Content-Length", strconv.Itoa(len(body)))
 	if warnings != "" {
 		headers.Set("X-Grok2API-Compatibility-Warnings", warnings)
@@ -411,7 +429,7 @@ func gatewayCompactionHTTPFailure(resp *http.Response, reqURL string, modelCatal
 	return &provider.Response{
 		StatusCode: resp.StatusCode, Status: resp.Status, Header: headers,
 		Body: io.NopCloser(bytes.NewReader(body)), UpstreamURL: reqURL,
-		Diagnostic: diagnostic, ModelCatalogChanged: modelCatalogChanged,
+		Diagnostic: diagnostic, RateLimit: rateLimit, ModelCatalogChanged: modelCatalogChanged,
 	}, transient, nil
 }
 

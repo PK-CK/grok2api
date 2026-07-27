@@ -15,6 +15,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	"github.com/chenyme/grok2api/backend/internal/pkg/batch"
+	"github.com/chenyme/grok2api/backend/internal/pkg/perfmetrics"
 	"github.com/chenyme/grok2api/backend/internal/pkg/resultcache"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 	"golang.org/x/sync/singleflight"
@@ -38,39 +39,70 @@ var (
 var ErrCredentialRefreshPermanent = errors.New("OAuth refresh token 已永久失效")
 
 const (
-	estimatedFreeTokenLimit     int64         = 1_000_000
-	freeUsageWindow             time.Duration = 24 * time.Hour
-	forcedRefreshMinInterval    time.Duration = 30 * time.Second
-	paidProbeRetryInterval      time.Duration = 15 * time.Minute
-	credentialRefreshAdvance    time.Duration = 3 * time.Minute
-	credentialRefreshSafetyPoll time.Duration = time.Minute
-	credentialRefreshTimeout    time.Duration = 30 * time.Second
-	credentialRefreshStateTTL   time.Duration = 5 * time.Second
-	credentialStateWriteTimeout time.Duration = 5 * time.Second
-	credentialRefreshBatchSize                = 100
-	managedTaskWorkerCeiling                  = 50
-	webQuotaRefreshQueueSize                  = 4096
-	webQuotaRefreshTimeout                    = 30 * time.Second
-	maxCredentialExportAccounts               = 10000
-	maxCredentialImportAccounts               = 10000
-	credentialImportChunkSize                 = 100
-	maxBuildConversionAccounts                = 1000
-	maxWebConsoleSyncAccounts                 = 1000
-	accountTaskBatchSize                      = 1000
-	buildBotFlagCacheTTL        time.Duration = 30 * time.Second
+	estimatedFreeTokenLimit         int64         = 1_000_000
+	freeUsageWindow                 time.Duration = 24 * time.Hour
+	forcedRefreshMinInterval        time.Duration = 30 * time.Second
+	paidProbeRetryInterval          time.Duration = 15 * time.Minute
+	credentialRefreshAdvance        time.Duration = 3 * time.Minute
+	credentialRefreshSafetyPoll     time.Duration = time.Minute
+	credentialRefreshTimeout        time.Duration = 30 * time.Second
+	credentialRefreshStateTTL       time.Duration = 5 * time.Second
+	credentialStateWriteTimeout     time.Duration = 5 * time.Second
+	credentialRefreshBatchSize                    = 100
+	managedTaskWorkerCeiling                      = 50
+	webQuotaRefreshQueueSize                      = 4096
+	webQuotaRefreshTimeout                        = 30 * time.Second
+	webQuotaRefreshDirtyTTL                       = 24 * time.Hour
+	webQuotaRefreshRetryInterval                  = 500 * time.Millisecond
+	webQuotaRefreshSharedPoll                     = time.Second
+	observedModelPersistInterval                  = 30 * time.Minute
+	observedModelLocalCacheTTL                    = 5 * time.Second
+	observedModelLockShards                       = 64
+	maxCredentialExportAccounts                   = 10000
+	maxCredentialImportAccounts                   = 10000
+	credentialImportChunkSize                     = 100
+	maxQuotaResetAccounts                         = 10000
+	quotaResetChunkSize                           = 500
+	maxBuildConversionAccounts                    = 1000
+	maxWebConsoleSyncAccounts                     = 1000
+	accountTaskBatchSize                          = 1000
+	buildBotFlagCacheTTL            time.Duration = 30 * time.Second
+	linkedDeleteRuntimeCleanupLimit               = 3 * time.Second
 )
 
 const permanentRefreshExpiredReason = "OAuth refresh token 已永久失效且 access token 已过期"
 const buildBotFlagCacheKey = "build-bot-flagged-account-ids"
 
 type webQuotaRefreshState struct {
-	pending bool
+	generation          uint64
+	publishedGeneration uint64
+	sharedGeneration    uint64
+	queued              bool
+	running             bool
+	nextAttemptAt       time.Time
+}
+
+type observedModelState struct {
+	model       string
+	persistedAt time.Time
+}
+
+type observedModelShard struct {
+	sync.Mutex
+	values        map[uint64]observedModelState
+	lastCleanupAt time.Time
 }
 
 type webQuotaRefreshRequest struct {
 	key       string
 	accountID uint64
 	mode      string
+}
+
+type QuotaRefreshStats struct {
+	Pending int
+	Queued  int
+	Running int
 }
 
 type QuotaType string
@@ -188,9 +220,15 @@ type ListFilter struct {
 	Provider  string
 	QuotaType string
 	Status    string
+	Egress    string
 	Renewal   string
 	Risk      string
-	Sort      repository.SortQuery
+	// Agreement applies only to grok_web accounts.
+	Agreement string
+	// Association values are provider-specific: Web supports build, console, and combined filters;
+	// Build and Console support only webLinked and webUnlinked.
+	Association string
+	Sort        repository.SortQuery
 }
 
 type Summary struct {
@@ -258,17 +296,22 @@ type Service struct {
 	refreshLock           repository.DistributedLock
 	concurrency           repository.ConcurrencyLimiter
 	quotaQueue            repository.QuotaRecoveryQueue
+	quotaRefreshState     repository.QuotaRefreshCoordinator
 	providers             *provider.Registry
 	cipher                *security.Cipher
 	refreshes             singleflight.Group
 	billingSyncs          singleflight.Group
 	quotaSyncs            singleflight.Group
 	identitySyncs         singleflight.Group
+	observedModelWrites   singleflight.Group
+	observedModelStore    repository.ObservedModelStateRepository
 	refreshMu             sync.Mutex
 	lastRefreshAt         map[uint64]time.Time
+	observedModelShards   [observedModelLockShards]observedModelShard
 	quotaRefreshMu        sync.Mutex
 	quotaRefreshes        map[string]*webQuotaRefreshState
 	quotaRefreshQueue     chan webQuotaRefreshRequest
+	quotaRefreshWake      chan struct{}
 	conversionPool        *batch.Pool
 	syncPool              *batch.Pool
 	refreshPool           *batch.Pool
@@ -286,9 +329,36 @@ func (s *Service) SetQuotaRecoveryQueue(queue repository.QuotaRecoveryQueue) {
 	s.quotaQueue = queue
 }
 
+func (s *Service) SetQuotaRefreshCoordinator(value repository.QuotaRefreshCoordinator) {
+	s.quotaRefreshState = value
+}
+
+func (s *Service) QuotaRefreshStats() QuotaRefreshStats {
+	s.quotaRefreshMu.Lock()
+	defer s.quotaRefreshMu.Unlock()
+	result := QuotaRefreshStats{Pending: len(s.quotaRefreshes)}
+	for _, state := range s.quotaRefreshes {
+		if state == nil {
+			continue
+		}
+		if state.queued {
+			result.Queued++
+		}
+		if state.running {
+			result.Running++
+		}
+	}
+	return result
+}
+
 // SetConcurrencyLimiter 让账号维护任务读取与推理路由相同的活动租约。
 func (s *Service) SetConcurrencyLimiter(value repository.ConcurrencyLimiter) {
 	s.concurrency = value
+}
+
+// SetObservedModelStore enables best-effort cross-instance duplicate suppression.
+func (s *Service) SetObservedModelStore(value repository.ObservedModelStateRepository) {
+	s.observedModelStore = value
 }
 
 func NewService(accounts repository.AccountRepository, audits repository.AuditRepository, deviceSessions repository.DeviceSessionRepository, sticky repository.StickySessionRepository, providers *provider.Registry, cipher *security.Cipher, refreshLock repository.DistributedLock) *Service {
@@ -297,6 +367,7 @@ func NewService(accounts repository.AccountRepository, audits repository.AuditRe
 		providers: providers, cipher: cipher, refreshLock: refreshLock,
 		lastRefreshAt: make(map[uint64]time.Time), quotaRefreshes: make(map[string]*webQuotaRefreshState),
 		quotaRefreshQueue:     make(chan webQuotaRefreshRequest, webQuotaRefreshQueueSize),
+		quotaRefreshWake:      make(chan struct{}, 1),
 		credentialRefreshWake: make(chan struct{}, 1),
 		autoClean: AutoCleanConfig{
 			Enabled: false, Interval: 10 * time.Minute, MinAge: time.Hour, IncludeDisabled: false,
@@ -343,7 +414,17 @@ func (s *Service) ProviderDefinition(value accountdomain.Provider) (provider.Def
 
 func (s *Service) List(ctx context.Context, page, pageSize int, search string, filter ListFilter) ([]View, int64, error) {
 	page, pageSize = normalizePage(page, pageSize)
-	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) || !oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") || !oneOf(filter.Status, "", "active", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") || !oneOf(filter.Renewal, "", "refreshable", "unrefreshable") || !oneOf(filter.Risk, "", "flagged", "normal") || (filter.Risk != "" && filter.Provider != string(accountdomain.ProviderBuild)) || !repository.IsValidSort(filter.Sort, "name", "type", "status", "createdAt") {
+	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) ||
+		!oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") ||
+		!oneOf(filter.Status, "", "active", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") ||
+		!oneOf(filter.Egress, "", "bound", "unbound") ||
+		!oneOf(filter.Renewal, "", "refreshable", "unrefreshable") ||
+		!oneOf(filter.Risk, "", "flagged", "normal") ||
+		(filter.Risk != "" && filter.Provider != string(accountdomain.ProviderBuild)) ||
+		!oneOf(filter.Agreement, "", "nsfwEnabled", "nsfwDisabled", "termsAccepted", "termsNotAccepted", "allAccepted", "allNotAccepted") ||
+		(filter.Agreement != "" && filter.Provider != string(accountdomain.ProviderWeb)) ||
+		!validAssociationFilter(filter.Provider, filter.Association) ||
+		!repository.IsValidSort(filter.Sort, "name", "type", "status", "createdAt") {
 		return nil, 0, ErrInvalidFilter
 	}
 	var refreshable *bool
@@ -351,7 +432,10 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 		value := filter.Renewal == "refreshable"
 		refreshable = &value
 	}
-	repositoryFilter := repository.AccountListFilter{Provider: filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Refreshable: refreshable, Now: s.now()}
+	repositoryFilter := repository.AccountListFilter{
+		Provider: filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: filter.Egress,
+		Refreshable: refreshable, Agreement: filter.Agreement, Association: filter.Association, Now: s.now(),
+	}
 	if filter.Risk != "" {
 		flaggedIDs, err := s.buildBotFlaggedAccountIDs(ctx)
 		if err != nil {
@@ -454,6 +538,22 @@ func oneOf(value string, allowed ...string) bool {
 	return false
 }
 
+// validAssociationFilter validates association filters against the selected provider.
+// Web keeps its six Build/Console/combined values; Build and Console filter only by Web links.
+func validAssociationFilter(providerValue, association string) bool {
+	if association == "" {
+		return true
+	}
+	switch providerValue {
+	case string(accountdomain.ProviderWeb):
+		return oneOf(association, "buildLinked", "buildUnlinked", "consoleLinked", "consoleUnlinked", "allLinked", "allUnlinked")
+	case string(accountdomain.ProviderBuild), string(accountdomain.ProviderConsole):
+		return oneOf(association, "webLinked", "webUnlinked")
+	default:
+		return false
+	}
+}
+
 // BatchUpdate 对一组账号应用同一组路由参数，单次最多处理一个管理端最大分页。
 func (s *Service) BatchUpdate(ctx context.Context, ids []uint64, input UpdateInput) (int64, error) {
 	ids, err := normalizeBatchIDs(ids)
@@ -481,21 +581,104 @@ func (s *Service) BatchUpdate(ctx context.Context, ids []uint64, input UpdateInp
 	return updated, nil
 }
 
-// BatchDelete 原子删除一组账号及其额度状态。
-func (s *Service) BatchDelete(ctx context.Context, ids []uint64) (int64, error) {
-	ids, err := normalizeBatchIDs(ids)
-	if err != nil {
-		return 0, err
+// AccountDeleteResult summarizes a single/batch delete with optional linked peers.
+type AccountDeleteResult struct {
+	Deleted           int64
+	RootsDeleted      int64
+	LinkedDeleted     int64
+	Skipped           int64
+	DeletedByProvider map[accountdomain.Provider]int64
+}
+
+// accountDeleteResultFromOutcome converts repository results using rows actually deleted.
+func accountDeleteResultFromOutcome(providerValue accountdomain.Provider, outcome repository.LinkedDeleteOutcome) AccountDeleteResult {
+	out := AccountDeleteResult{
+		Deleted:           outcome.Deleted,
+		RootsDeleted:      outcome.RootsDeleted,
+		LinkedDeleted:     outcome.Deleted - outcome.RootsDeleted,
+		Skipped:           int64(len(outcome.SkippedRoots)),
+		DeletedByProvider: map[accountdomain.Provider]int64{},
 	}
-	for _, id := range ids {
-		_ = s.sticky.DeleteByAccount(ctx, id)
+	if providerValue.IsValid() && outcome.RootsDeleted > 0 {
+		out.DeletedByProvider[providerValue] = outcome.RootsDeleted
+	}
+	for provider, count := range outcome.LinkedDeletedByProvider {
+		out.DeletedByProvider[provider] += count
+	}
+	return out
+}
+
+// deleteStickyAccounts uses the optional batch capability and falls back for custom stores.
+func (s *Service) deleteStickyAccounts(ctx context.Context, accountIDs []uint64) (int, error) {
+	if s.sticky == nil || len(accountIDs) == 0 {
+		return 0, nil
+	}
+	if batchDeleter, ok := s.sticky.(repository.StickySessionBatchDeleter); ok {
+		if err := batchDeleter.DeleteByAccounts(ctx, accountIDs); err != nil {
+			return len(accountIDs), err
+		}
+		return 0, nil
+	}
+	failures := 0
+	var firstErr error
+	for _, id := range accountIDs {
+		if err := s.sticky.DeleteByAccount(ctx, id); err != nil {
+			failures++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return failures, firstErr
+}
+
+// finishLinkedDelete clears runtime state after the database transaction commits.
+func (s *Service) finishLinkedDelete(ctx context.Context, deletedIDs []uint64) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), linkedDeleteRuntimeCleanupLimit)
+	defer cancel()
+	if failures, err := s.deleteStickyAccounts(cleanupCtx, deletedIDs); err != nil && s.logger != nil {
+		s.logger.Warn("linked_account_runtime_cleanup_failed", "accounts", len(deletedIDs), "failures", failures, "error", err)
+	}
+	for _, id := range deletedIDs {
 		s.clearRefreshState(id)
 	}
-	deleted, err := s.accounts.DeleteMany(ctx, ids)
-	if err == nil {
+}
+
+// BatchDelete atomically removes roots and quota state without expanding linked accounts.
+func (s *Service) BatchDelete(ctx context.Context, ids []uint64) (int64, error) {
+	result, err := s.batchDeleteWithLinkedMode(ctx, accountdomain.Provider(""), ids, nil, true)
+	return result.Deleted, err
+}
+
+// BatchDeleteWithLinked deletes root accounts and optional linked peers resolved from binding tables.
+// Roots with active video jobs are skipped together with their linked group; other groups are deleted.
+func (s *Service) BatchDeleteWithLinked(ctx context.Context, providerValue accountdomain.Provider, ids []uint64, targets []accountdomain.Provider) (AccountDeleteResult, error) {
+	return s.batchDeleteWithLinkedMode(ctx, providerValue, ids, targets, true)
+}
+
+// batchDeleteWithLinkedMode is the shared atomic path; skipMedia selects reject-all or skip-group behavior.
+func (s *Service) batchDeleteWithLinkedMode(ctx context.Context, providerValue accountdomain.Provider, ids []uint64, targets []accountdomain.Provider, skipMedia bool) (AccountDeleteResult, error) {
+	var out AccountDeleteResult
+	ids, err := normalizeBatchIDs(ids)
+	if err != nil {
+		return out, err
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if len(targets) > 0 && !providerValue.IsValid() {
+		return out, invalidInput("账号来源无效")
+	}
+	// Atomic path: lock roots → expand links → lock final → media handling → delete.
+	outcome, err := s.accounts.DeleteManyWithLinked(ctx, providerValue, ids, targets, skipMedia)
+	if err != nil {
+		return out, mapLinkedDeleteError(err)
+	}
+	s.finishLinkedDelete(ctx, outcome.DeletedIDs)
+	if outcome.Deleted > 0 {
 		s.invalidateBuildBotFlagCache()
 	}
-	return deleted, mapRepositoryError(err)
+	return accountDeleteResultFromOutcome(providerValue, outcome), nil
 }
 
 // AccountsBelongToProvider 校验批量账号是否全部属于指定号池。
@@ -515,10 +698,19 @@ func (s *Service) AccountsBelongToProvider(ctx context.Context, ids []uint64, pr
 	return count == int64(len(values)), nil
 }
 
-// CleanupAccounts 按管理端状态清理指定 Provider 账号；正常、待重置和检测中的账号不在清理范围内。
-func (s *Service) CleanupAccounts(ctx context.Context, providerValue accountdomain.Provider, statuses []CleanupStatus) (int64, error) {
+// CleanupResult summarizes rows deleted and root groups skipped by one cleanup operation.
+type CleanupResult struct {
+	Deleted           int64
+	RootsDeleted      int64
+	LinkedDeleted     int64
+	Skipped           int64
+	DeletedByProvider map[accountdomain.Provider]int64
+}
+
+// validateCleanupSelection validates cleanup states and linked target providers.
+func validateCleanupSelection(providerValue accountdomain.Provider, statuses []CleanupStatus, targets []accountdomain.Provider) (map[CleanupStatus]struct{}, error) {
 	if !providerValue.IsValid() {
-		return 0, invalidInput("账号来源无效")
+		return nil, invalidInput("账号来源无效")
 	}
 	selected := make(map[CleanupStatus]struct{}, len(statuses))
 	for _, status := range statuses {
@@ -526,41 +718,86 @@ func (s *Service) CleanupAccounts(ctx context.Context, providerValue accountdoma
 		case CleanupStatusCooldown, CleanupStatusDisabled, CleanupStatusReauthRequired:
 			selected[status] = struct{}{}
 		default:
-			return 0, invalidInput("账号清理状态无效")
+			return nil, invalidInput("账号清理状态无效")
 		}
 	}
 	if len(selected) == 0 {
-		return 0, invalidInput("至少选择一种账号状态")
+		return nil, invalidInput("至少选择一种账号状态")
+	}
+	for _, target := range targets {
+		if !target.IsValid() {
+			return nil, invalidInput("关联删除目标无效")
+		}
+		if target == providerValue {
+			return nil, invalidInput("关联删除目标不能包含当前号池")
+		}
+	}
+	return selected, nil
+}
+
+// CleanupAccounts deletes accounts in selected admin states; healthy, waiting-reset, and probing accounts are excluded.
+// Linked targets are resolved from binding tables regardless of peer state, and active-media groups are skipped whole.
+// The ID cursor always advances, so skipped groups cannot stall a cleanup batch.
+func (s *Service) CleanupAccounts(ctx context.Context, providerValue accountdomain.Provider, statuses []CleanupStatus, targets []accountdomain.Provider) (CleanupResult, error) {
+	out := CleanupResult{DeletedByProvider: map[accountdomain.Provider]int64{}}
+	selected, err := validateCleanupSelection(providerValue, statuses, targets)
+	if err != nil {
+		return out, err
 	}
 
 	const cleanupBatchSize = 500
 	now := s.now()
-	var deleted int64
 	for _, status := range []CleanupStatus{CleanupStatusDisabled, CleanupStatusReauthRequired, CleanupStatusCooldown} {
 		if _, ok := selected[status]; !ok {
 			continue
 		}
+		var afterID uint64
 		for {
-			ids, candidates, err := s.accounts.DeleteAccountStatusBatch(ctx, providerValue, string(status), now, cleanupBatchSize)
+			outcome, candidates, maxID, err := s.accounts.DeleteAccountStatusBatchWithLinked(ctx, providerValue, string(status), now, afterID, cleanupBatchSize, targets)
 			if err != nil {
-				return deleted, mapRepositoryError(err)
+				return out, mapLinkedDeleteError(err)
 			}
-			for _, id := range ids {
-				if s.sticky != nil {
-					_ = s.sticky.DeleteByAccount(ctx, id)
-				}
-				s.clearRefreshState(id)
+			s.finishLinkedDelete(ctx, outcome.DeletedIDs)
+			out.Deleted += outcome.Deleted
+			out.RootsDeleted += outcome.RootsDeleted
+			out.LinkedDeleted += outcome.Deleted - outcome.RootsDeleted
+			out.Skipped += int64(len(outcome.SkippedRoots))
+			if outcome.RootsDeleted > 0 {
+				out.DeletedByProvider[providerValue] += outcome.RootsDeleted
 			}
-			deleted += int64(len(ids))
+			for provider, count := range outcome.LinkedDeletedByProvider {
+				out.DeletedByProvider[provider] += count
+			}
 			if candidates < cleanupBatchSize {
 				break
 			}
+			afterID = maxID
 		}
 	}
-	if deleted > 0 {
+	if out.Deleted > 0 {
 		s.invalidateBuildBotFlagCache()
 	}
-	return deleted, nil
+	return out, nil
+}
+
+// PreviewCleanup returns root and linked-peer counts for the cleanup confirmation dialog.
+// The preview is informational; deletion revalidates state inside each transaction.
+func (s *Service) PreviewCleanup(ctx context.Context, providerValue accountdomain.Provider, statuses []CleanupStatus, targets []accountdomain.Provider) (repository.CleanupPreview, error) {
+	selected, err := validateCleanupSelection(providerValue, statuses, targets)
+	if err != nil {
+		return repository.CleanupPreview{}, err
+	}
+	raw := make([]string, 0, len(selected))
+	for _, status := range []CleanupStatus{CleanupStatusDisabled, CleanupStatusReauthRequired, CleanupStatusCooldown} {
+		if _, ok := selected[status]; ok {
+			raw = append(raw, string(status))
+		}
+	}
+	preview, err := s.accounts.CountCleanupWithLinked(ctx, providerValue, raw, s.now(), targets)
+	if err != nil {
+		return repository.CleanupPreview{}, mapLinkedDeleteError(err)
+	}
+	return preview, nil
 }
 
 func (s *Service) Get(ctx context.Context, id uint64) (View, error) {
@@ -606,11 +843,72 @@ func (s *Service) ObserveResponseModel(ctx context.Context, id uint64, model str
 	if model == "" {
 		return nil
 	}
-	return s.accounts.UpdateObservedModel(ctx, id, model, time.Now().UTC())
+	_, err, _ := s.observedModelWrites.Do(strconv.FormatUint(id, 10)+"\x00"+model, func() (any, error) {
+		now := s.now()
+		shard := s.observedModelShard(id)
+		shard.Lock()
+		if shard.values == nil {
+			shard.values = make(map[uint64]observedModelState)
+		}
+		if shard.lastCleanupAt.IsZero() || now.Sub(shard.lastCleanupAt) >= observedModelPersistInterval {
+			for accountID, state := range shard.values {
+				if now.Sub(state.persistedAt) >= observedModelPersistInterval {
+					delete(shard.values, accountID)
+				}
+			}
+			shard.lastCleanupAt = now
+		}
+		state, exists := shard.values[id]
+		localFresh := exists && state.model == model && observedModelStateIsFresh(now, state.persistedAt)
+		if localFresh && (s.observedModelStore == nil || now.Sub(state.persistedAt) < observedModelLocalCacheTTL) {
+			shard.Unlock()
+			return nil, nil
+		}
+		shard.Unlock()
+		if s.observedModelStore != nil {
+			shared, ok, sharedErr := s.observedModelStore.GetObservedModelState(ctx, id)
+			if sharedErr == nil && ok && shared.Model == model && observedModelStateIsFresh(now, shared.ObservedAt) {
+				shard.Lock()
+				shard.values[id] = observedModelState{model: model, persistedAt: now}
+				shard.Unlock()
+				return nil, nil
+			}
+		}
+		updated := true
+		if writer, ok := s.accounts.(repository.ObservedModelWriter); ok {
+			var err error
+			updated, err = writer.UpdateObservedModelIfNewer(ctx, id, model, now)
+			if err != nil {
+				return nil, err
+			}
+		} else if err := s.accounts.UpdateObservedModel(ctx, id, model, now); err != nil {
+			return nil, err
+		}
+		if updated && s.observedModelStore != nil {
+			_ = s.observedModelStore.SetObservedModelState(ctx, id, repository.ObservedModelState{Model: model, ObservedAt: now}, observedModelPersistInterval)
+		}
+		shard.Lock()
+		current, exists := shard.values[id]
+		if !exists || !current.persistedAt.After(now) {
+			shard.values[id] = observedModelState{model: model, persistedAt: now}
+		}
+		shard.Unlock()
+		return nil, nil
+	})
+	return err
+}
+
+func (s *Service) observedModelShard(id uint64) *observedModelShard {
+	return &s.observedModelShards[id%observedModelLockShards]
+}
+
+func observedModelStateIsFresh(now, persistedAt time.Time) bool {
+	elapsed := now.Sub(persistedAt)
+	return elapsed >= 0 && elapsed < observedModelPersistInterval
 }
 
 func newQuotaView(billing *accountdomain.Billing, observedTokens int64, recovery *accountdomain.QuotaRecovery, observedModel string, buildSuperEntitled bool) QuotaView {
-	// Billing paid 优先：保留真实额度数值。
+	// Upstream paid billing takes precedence and preserves reported quota values.
 	if billing != nil && billing.IsPaid() {
 		periodStart, periodEnd := billing.BillingPeriodStart, billing.BillingPeriodEnd
 		if billing.UsagePeriodType != "" {
@@ -1564,15 +1862,49 @@ func (s *Service) MarkBuildAPIFallback(ctx context.Context, id uint64, enabled b
 }
 
 func (s *Service) Delete(ctx context.Context, id uint64) error {
-	if s.sticky != nil {
-		_ = s.sticky.DeleteByAccount(ctx, id)
+	// Single-account delete must preserve ErrNotFound when the root row is gone
+	// (BatchDeleteWithLinked/DeleteMany return deleted=0, nil for missing IDs).
+	result, err := s.DeleteWithLinked(ctx, accountdomain.Provider(""), id, nil)
+	if err != nil {
+		return err
 	}
-	s.clearRefreshState(id)
-	err := s.accounts.Delete(ctx, id)
-	if err == nil {
-		s.invalidateBuildBotFlagCache()
+	if result.Deleted == 0 {
+		return ErrNotFound
 	}
-	return mapRepositoryError(err)
+	return nil
+}
+
+// DeleteWithLinked deletes one account and optional linked peers.
+// A single delete is rejected if any account in the final group has an active video job.
+func (s *Service) DeleteWithLinked(ctx context.Context, providerValue accountdomain.Provider, id uint64, targets []accountdomain.Provider) (AccountDeleteResult, error) {
+	if id == 0 {
+		return AccountDeleteResult{}, invalidInput("账号 ID 无效")
+	}
+	result, err := s.batchDeleteWithLinkedMode(ctx, providerValue, []uint64{id}, targets, false)
+	if err != nil {
+		return result, err
+	}
+	// Fail closed for the single-root API: missing root must not report success.
+	if result.Deleted == 0 {
+		return result, ErrNotFound
+	}
+	return result, nil
+}
+
+// PreviewLinkedDelete returns root/linked counts for the delete confirmation UI.
+func (s *Service) PreviewLinkedDelete(ctx context.Context, providerValue accountdomain.Provider, ids []uint64, targets []accountdomain.Provider) (repository.LinkedDeleteResolution, error) {
+	ids, err := normalizeBatchIDs(ids)
+	if err != nil {
+		return repository.LinkedDeleteResolution{}, err
+	}
+	if !providerValue.IsValid() {
+		return repository.LinkedDeleteResolution{}, invalidInput("账号来源无效")
+	}
+	resolution, err := s.accounts.ResolveLinkedDeleteIDs(ctx, providerValue, ids, targets)
+	if err != nil {
+		return repository.LinkedDeleteResolution{}, mapLinkedDeleteError(err)
+	}
+	return resolution, nil
 }
 
 func (s *Service) MarkReauthRequired(ctx context.Context, id uint64, reason string) error {
@@ -2191,11 +2523,11 @@ func (s *Service) refreshQuotaMode(ctx context.Context, id uint64, mode string) 
 	var tier accountdomain.WebTier
 	quotaKind, _ := s.providers.QuotaKind(value.Provider)
 	if quotaKind == provider.QuotaRemoteWindow {
-		// 单模式核实只负责更新本次 429 对应的窗口。套餐判级由完整额度同步负责；
-		// 这里再次调用 SyncQuota 会重复请求当前模式，并额外访问其他额度端点。
+		// A single-mode reconciliation updates only the window associated with this 429.
+		// Full quota synchronization remains responsible for tier detection and other modes.
 		tier = value.WebTier
 	}
-	now := time.Now().UTC()
+	now := s.now()
 	if err := s.accounts.SaveQuotaWindows(ctx, id, tier, now, []accountdomain.QuotaWindow{window}); err != nil {
 		return accountdomain.QuotaWindow{}, err
 	}
@@ -2207,40 +2539,59 @@ func (s *Service) refreshQuotaMode(ctx context.Context, id uint64, mode string) 
 	return window, nil
 }
 
-// QueueQuotaRefresh 在成功调用后异步同步远端窗口额度；当前 Web Free 账号同步 Chat 模式。
+// QueueQuotaRefresh asynchronously refreshes the remote quota window after a successful request.
 func (s *Service) QueueQuotaRefresh(id uint64, mode string) {
 	mode = strings.TrimSpace(mode)
-	if id == 0 || (mode != "" && mode != "weekly" && !isWebChatQuotaMode(mode)) {
+	if id == 0 || (mode != "weekly" && !isWebChatQuotaMode(mode)) {
 		return
 	}
 	key := strconv.FormatUint(id, 10) + ":" + mode
 	s.quotaRefreshMu.Lock()
-	if state := s.quotaRefreshes[key]; state != nil {
-		state.pending = true
-		s.quotaRefreshMu.Unlock()
-		return
+	state := s.quotaRefreshes[key]
+	if state == nil {
+		state = &webQuotaRefreshState{}
+		s.quotaRefreshes[key] = state
 	}
-	s.quotaRefreshes[key] = &webQuotaRefreshState{}
+	state.generation++
+	state.nextAttemptAt = time.Time{}
+	enqueued := state.queued || state.running || s.enqueueQuotaRefreshLocked(webQuotaRefreshRequest{key: key, accountID: id, mode: mode}, state)
 	s.quotaRefreshMu.Unlock()
-	select {
-	case s.quotaRefreshQueue <- webQuotaRefreshRequest{key: key, accountID: id, mode: mode}:
-	default:
-		s.quotaRefreshMu.Lock()
-		delete(s.quotaRefreshes, key)
-		s.quotaRefreshMu.Unlock()
+	if !enqueued {
+		perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "enqueue", Outcome: "queue_full"}, 1)
 		s.logger.Warn("web_quota_refresh_queue_full", "account_id", id, "mode", mode)
+		s.wakeQuotaRefreshRecovery()
 	}
 }
 
-// QueueWebQuotaRefresh 保留给现有内部调用方，统一实现由 QueueQuotaRefresh 承担。
+func (s *Service) enqueueQuotaRefreshLocked(request webQuotaRefreshRequest, state *webQuotaRefreshState) bool {
+	if state == nil || state.queued || state.running {
+		return state != nil
+	}
+	select {
+	case s.quotaRefreshQueue <- request:
+		state.queued = true
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) wakeQuotaRefreshRecovery() {
+	select {
+	case s.quotaRefreshWake <- struct{}{}:
+	default:
+	}
+}
+
+// QueueWebQuotaRefresh preserves the existing internal API while delegating to QueueQuotaRefresh.
 func (s *Service) QueueWebQuotaRefresh(id uint64, mode string) {
 	s.QueueQuotaRefresh(id, mode)
 }
 
-// RunWebQuotaRefresh 使用固定 Worker 数处理成功请求后的额度同步，避免按账号无界创建 goroutine。
+// RunWebQuotaRefresh uses a fixed worker set to avoid unbounded goroutine creation.
 func (s *Service) RunWebQuotaRefresh(ctx context.Context) {
 	var workers sync.WaitGroup
-	workers.Add(managedTaskWorkerCeiling)
+	workers.Add(managedTaskWorkerCeiling + 1)
 	for range managedTaskWorkerCeiling {
 		go func() {
 			defer workers.Done()
@@ -2249,13 +2600,26 @@ func (s *Service) RunWebQuotaRefresh(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case request := <-s.quotaRefreshQueue:
+					s.quotaRefreshMu.Lock()
+					state := s.quotaRefreshes[request.key]
+					if state == nil || state.running {
+						s.quotaRefreshMu.Unlock()
+						continue
+					}
+					state.queued = false
+					state.running = true
+					s.quotaRefreshMu.Unlock()
 					if err := batch.Do(ctx, func(workCtx context.Context) error {
 						s.runWebQuotaRefresh(workCtx, request)
 						return nil
 					}); err != nil {
 						s.quotaRefreshMu.Lock()
-						delete(s.quotaRefreshes, request.key)
+						if state := s.quotaRefreshes[request.key]; state != nil {
+							state.running = false
+							state.nextAttemptAt = time.Now().UTC().Add(webQuotaRefreshRetryInterval)
+						}
 						s.quotaRefreshMu.Unlock()
+						s.wakeQuotaRefreshRecovery()
 						if ctx.Err() == nil {
 							var panicErr *batch.PanicError
 							if errors.As(err, &panicErr) {
@@ -2269,23 +2633,69 @@ func (s *Service) RunWebQuotaRefresh(ctx context.Context) {
 			}
 		}()
 	}
+	go func() {
+		defer workers.Done()
+		s.runQuotaRefreshRecovery(ctx)
+	}()
 	workers.Wait()
 }
 
 func (s *Service) runWebQuotaRefresh(parent context.Context, request webQuotaRefreshRequest) {
 	for {
-		// Worker 开始前已经合并的重复请求由本轮远端快照覆盖。只有网络请求
-		// 进行期间再次到达的调用才需要尾随刷新，避免每个突发批次固定请求两次。
 		s.quotaRefreshMu.Lock()
 		state := s.quotaRefreshes[request.key]
 		if state == nil {
 			s.quotaRefreshMu.Unlock()
 			return
 		}
-		state.pending = false
+		localGeneration := state.generation
+		publishedGeneration := state.publishedGeneration
+		sharedGeneration := state.sharedGeneration
 		s.quotaRefreshMu.Unlock()
 
 		ctx, cancel := context.WithTimeout(parent, webQuotaRefreshTimeout)
+		if s.quotaRefreshState != nil && publishedGeneration < localGeneration {
+			generation, err := s.quotaRefreshState.MarkQuotaRefreshDirty(ctx, request.accountID, request.mode, webQuotaRefreshDirtyTTL)
+			if err != nil {
+				cancel()
+				s.deferQuotaRefresh(request.key)
+				perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "publish", Outcome: "failed"}, 1)
+				s.logger.Warn("web_quota_refresh_dirty_publish_failed", "account_id", request.accountID, "mode", request.mode, "error", err)
+				return
+			}
+			sharedGeneration = generation
+			s.quotaRefreshMu.Lock()
+			if current := s.quotaRefreshes[request.key]; current != nil && current.publishedGeneration < localGeneration {
+				current.publishedGeneration = localGeneration
+				current.sharedGeneration = generation
+			}
+			s.quotaRefreshMu.Unlock()
+		}
+		if s.quotaRefreshState != nil && publishedGeneration >= localGeneration && sharedGeneration > 0 {
+			generation, dirty, err := s.quotaRefreshState.QuotaRefreshGeneration(ctx, request.accountID, request.mode)
+			if err != nil {
+				cancel()
+				s.deferQuotaRefresh(request.key)
+				return
+			}
+			if generation > sharedGeneration {
+				sharedGeneration = generation
+				s.quotaRefreshMu.Lock()
+				if current := s.quotaRefreshes[request.key]; current != nil {
+					current.sharedGeneration = generation
+				}
+				s.quotaRefreshMu.Unlock()
+			}
+			if !dirty && generation == sharedGeneration {
+				cancel()
+				s.quotaRefreshMu.Lock()
+				if current := s.quotaRefreshes[request.key]; current != nil && current.generation == localGeneration {
+					delete(s.quotaRefreshes, request.key)
+				}
+				s.quotaRefreshMu.Unlock()
+				return
+			}
+		}
 		refreshMode := request.mode
 		if windows, err := s.accounts.GetQuotaWindows(ctx, []uint64{request.accountID}); err == nil {
 			for _, window := range windows[request.accountID] {
@@ -2295,41 +2705,155 @@ func (s *Service) runWebQuotaRefresh(parent context.Context, request webQuotaRef
 				}
 			}
 		}
-		if refreshMode != "" {
-			var refreshErr error
-			acquired := true
-			var release func()
-			if s.refreshLock != nil {
-				release, acquired, refreshErr = s.refreshLock.Acquire(ctx, "quota-refresh:"+request.key, webQuotaRefreshTimeout)
+		var refreshErr error
+		acquired := true
+		var release func()
+		if s.refreshLock != nil {
+			effectiveKey := strconv.FormatUint(request.accountID, 10) + ":" + refreshMode
+			release, acquired, refreshErr = s.refreshLock.Acquire(ctx, "quota-refresh:"+effectiveKey, webQuotaRefreshTimeout)
+		}
+		if refreshErr == nil && acquired {
+			if err := s.syncPool.Do(ctx, func(workCtx context.Context) error {
+				_, refreshErr = s.RefreshWebQuotaMode(workCtx, request.accountID, refreshMode)
+				return refreshErr
+			}); err != nil {
+				refreshErr = err
 			}
-			if refreshErr == nil && acquired {
-				if err := s.syncPool.Do(ctx, func(workCtx context.Context) error {
-					_, refreshErr = s.RefreshWebQuotaMode(workCtx, request.accountID, refreshMode)
-					return refreshErr
-				}); err != nil {
-					refreshErr = err
-				}
-			}
-			if release != nil {
-				release()
-			}
+		}
+		if release != nil {
+			release()
+		}
+		cancel()
+		if refreshErr != nil || !acquired {
 			if refreshErr != nil && !errors.Is(refreshErr, context.Canceled) {
 				s.logger.Warn("web_quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
 			}
+			s.deferQuotaRefresh(request.key)
+			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "retry"}, 1)
+			return
 		}
-		cancel()
 
+		currentShared := sharedGeneration
+		sharedDirty := s.quotaRefreshState != nil
+		if s.quotaRefreshState != nil {
+			generationCtx, generationCancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+			var generationErr error
+			currentShared, sharedDirty, generationErr = s.quotaRefreshState.QuotaRefreshGeneration(generationCtx, request.accountID, request.mode)
+			generationCancel()
+			if generationErr != nil {
+				s.deferQuotaRefresh(request.key)
+				return
+			}
+		}
 		s.quotaRefreshMu.Lock()
 		state = s.quotaRefreshes[request.key]
-		if state != nil && state.pending {
-			state.pending = false
-			s.quotaRefreshMu.Unlock()
+		localChanged := state != nil && state.generation != localGeneration
+		s.quotaRefreshMu.Unlock()
+		if localChanged || (s.quotaRefreshState != nil && currentShared != sharedGeneration) {
+			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "trailing"}, 1)
 			continue
 		}
-		delete(s.quotaRefreshes, request.key)
+		if s.quotaRefreshState != nil && sharedDirty {
+			clearCtx, clearCancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+			cleared, clearErr := s.quotaRefreshState.ClearQuotaRefreshDirty(clearCtx, request.accountID, request.mode, sharedGeneration)
+			clearCancel()
+			if clearErr != nil || !cleared {
+				if clearErr != nil {
+					s.logger.Warn("web_quota_refresh_dirty_clear_failed", "account_id", request.accountID, "mode", request.mode, "error", clearErr)
+				}
+				continue
+			}
+		}
+		s.quotaRefreshMu.Lock()
+		state = s.quotaRefreshes[request.key]
+		if state != nil && state.generation == localGeneration {
+			delete(s.quotaRefreshes, request.key)
+			s.quotaRefreshMu.Unlock()
+			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "success"}, 1)
+			return
+		}
 		s.quotaRefreshMu.Unlock()
+	}
+}
+
+func (s *Service) deferQuotaRefresh(key string) {
+	s.quotaRefreshMu.Lock()
+	if state := s.quotaRefreshes[key]; state != nil {
+		state.running = false
+		state.nextAttemptAt = time.Now().UTC().Add(webQuotaRefreshRetryInterval)
+	}
+	s.quotaRefreshMu.Unlock()
+	s.wakeQuotaRefreshRecovery()
+}
+
+func (s *Service) runQuotaRefreshRecovery(ctx context.Context) {
+	retryTicker := time.NewTicker(webQuotaRefreshRetryInterval)
+	sharedTicker := time.NewTicker(webQuotaRefreshSharedPoll)
+	defer retryTicker.Stop()
+	defer sharedTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.quotaRefreshWake:
+			s.requeueQuotaRefreshes()
+		case <-retryTicker.C:
+			s.requeueQuotaRefreshes()
+		case now := <-sharedTicker.C:
+			s.recoverSharedQuotaRefreshes(ctx, now.UTC())
+			s.requeueQuotaRefreshes()
+		}
+	}
+}
+
+func (s *Service) requeueQuotaRefreshes() {
+	now := time.Now().UTC()
+	s.quotaRefreshMu.Lock()
+	for key, state := range s.quotaRefreshes {
+		if state == nil || state.queued || state.running || now.Before(state.nextAttemptAt) {
+			continue
+		}
+		separator := strings.IndexByte(key, ':')
+		if separator <= 0 || separator == len(key)-1 {
+			continue
+		}
+		accountID, err := strconv.ParseUint(key[:separator], 10, 64)
+		if err != nil {
+			continue
+		}
+		if !s.enqueueQuotaRefreshLocked(webQuotaRefreshRequest{key: key, accountID: accountID, mode: key[separator+1:]}, state) {
+			break
+		}
+	}
+	s.quotaRefreshMu.Unlock()
+}
+
+func (s *Service) recoverSharedQuotaRefreshes(parent context.Context, now time.Time) {
+	if s.quotaRefreshState == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	values, err := s.quotaRefreshState.ListQuotaRefreshDirty(ctx, now, 100)
+	cancel()
+	if err != nil {
+		s.logger.Warn("web_quota_refresh_dirty_list_failed", "error", err)
+		return
+	}
+	s.quotaRefreshMu.Lock()
+	for _, value := range values {
+		key := strconv.FormatUint(value.AccountID, 10) + ":" + value.Mode
+		state := s.quotaRefreshes[key]
+		if state == nil {
+			state = &webQuotaRefreshState{generation: 1, publishedGeneration: 1, sharedGeneration: value.Generation}
+			s.quotaRefreshes[key] = state
+		} else if value.Generation > state.sharedGeneration {
+			state.sharedGeneration = value.Generation
+		}
+		if !state.queued && !state.running && !s.enqueueQuotaRefreshLocked(webQuotaRefreshRequest{key: key, accountID: value.AccountID, mode: value.Mode}, state) {
+			break
+		}
+	}
+	s.quotaRefreshMu.Unlock()
 }
 
 func (s *Service) ListDueWebQuotaWindows(ctx context.Context, now time.Time, limit int) ([]accountdomain.QuotaWindow, error) {
@@ -2501,6 +3025,43 @@ func (s *Service) BatchRefreshBilling(ctx context.Context, ids []uint64) (int, i
 	return s.refreshBillings(ctx, values, nil)
 }
 
+// BatchResetQuotaState clears local Build quota recovery state without changing
+// upstream billing snapshots or historical audit usage.
+func (s *Service) BatchResetQuotaState(ctx context.Context, ids []uint64) (int, error) {
+	values, err := normalizeIDs(ids, maxQuotaResetAccounts)
+	if err != nil {
+		return 0, err
+	}
+	for start := 0; start < len(values); start += quotaResetChunkSize {
+		end := min(start+quotaResetChunkSize, len(values))
+		count, countErr := s.accounts.CountProviderAccountsByIDs(ctx, accountdomain.ProviderBuild, values[start:end])
+		if countErr != nil {
+			return 0, countErr
+		}
+		if count != int64(end-start) {
+			return 0, invalidInput("仅 Grok Build 账号支持手动重置额度状态")
+		}
+	}
+	reset := 0
+	for start := 0; start < len(values); start += quotaResetChunkSize {
+		if err := ctx.Err(); err != nil {
+			return reset, err
+		}
+		end := min(start+quotaResetChunkSize, len(values))
+		if err := s.accounts.ResetQuotaState(ctx, accountdomain.ProviderBuild, values[start:end]); err != nil {
+			return reset, err
+		}
+		reset += end - start
+	}
+	return reset, nil
+}
+
+// ResetAllBuildQuotaState clears local quota state for every enabled Build
+// account without materializing the complete account ID set in memory.
+func (s *Service) ResetAllBuildQuotaState(ctx context.Context) (int64, error) {
+	return s.accounts.ResetProviderQuotaState(ctx, accountdomain.ProviderBuild, true)
+}
+
 // BatchRefreshQuota 使用有限并发同步选中 Web 或 Console 账号的额度窗口。
 func (s *Service) BatchRefreshQuota(ctx context.Context, ids []uint64) (int, int, error) {
 	values, err := normalizeBatchIDs(ids)
@@ -2654,6 +3215,17 @@ func invalidInput(message string) error {
 }
 
 // mapRepositoryError 隔离持久化层错误，避免 transport 依赖仓储实现语义。
+func mapLinkedDeleteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "关联删除目标") || strings.Contains(msg, "账号来源无效") || strings.Contains(msg, "不支持清理账号状态") {
+		return invalidInput(msg)
+	}
+	return mapRepositoryError(err)
+}
+
 func mapRepositoryError(err error) error {
 	if errors.Is(err, repository.ErrNotFound) {
 		return ErrNotFound

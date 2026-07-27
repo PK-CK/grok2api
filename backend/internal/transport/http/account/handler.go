@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -150,12 +152,16 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/accounts/web/:id/nsfw", h.enableWebNSFW)
 	router.POST("/accounts/console/refresh-quotas", h.refreshAllConsoleQuotas)
 	router.POST("/accounts/refresh-billing", h.refreshAllBilling)
+	router.POST("/accounts/reset-quota", h.resetAllBuildQuota)
 	router.POST("/accounts/refresh-tokens", h.refreshAllTokens)
 	router.POST("/accounts/cleanup", h.cleanup)
+	router.POST("/accounts/cleanup-preview", h.cleanupPreview)
 	router.POST("/accounts/batch/refresh-billing", h.batchRefreshBilling)
+	router.POST("/accounts/batch/reset-quota", h.batchResetQuota)
 	router.POST("/accounts/batch/refresh-quotas", h.batchRefreshQuotas)
 	router.POST("/accounts/batch/refresh-tokens", h.batchRefreshTokens)
 	router.PATCH("/accounts/batch", h.batchUpdate)
+	router.POST("/accounts/deletion-preview", h.previewDeletion)
 	router.DELETE("/accounts", h.batchDelete)
 	router.PATCH("/accounts/:id", h.update)
 	router.DELETE("/accounts/:id", h.delete)
@@ -186,13 +192,21 @@ type batchUpdateRequest struct {
 }
 
 type batchDeleteRequest struct {
-	IDs      []string `json:"ids" binding:"required"`
-	Provider string   `json:"provider" binding:"required"`
+	IDs                 []string `json:"ids" binding:"required"`
+	Provider            string   `json:"provider" binding:"required"`
+	LinkedDeleteTargets []string `json:"linkedDeleteTargets"`
+}
+
+type deletionPreviewRequest struct {
+	IDs                 []string `json:"ids" binding:"required"`
+	Provider            string   `json:"provider" binding:"required"`
+	LinkedDeleteTargets []string `json:"linkedDeleteTargets"`
 }
 
 type accountCleanupRequest struct {
-	Provider string                     `json:"provider" binding:"required"`
-	Statuses []accountapp.CleanupStatus `json:"statuses" binding:"required"`
+	Provider            string                     `json:"provider" binding:"required"`
+	Statuses            []accountapp.CleanupStatus `json:"statuses" binding:"required"`
+	LinkedDeleteTargets []string                   `json:"linkedDeleteTargets"`
 }
 
 type buildConversionRequest struct {
@@ -279,6 +293,8 @@ type accountResponse struct {
 	BuildSuperEntitled         bool                    `json:"buildSuperEntitled"`
 	BuildRouteMode             string                  `json:"buildRouteMode"`
 	BuildBotFlagged            bool                    `json:"buildBotFlagged"`
+	EgressNodeID               uint64                  `json:"egressNodeId,omitempty,string"`
+	EgressAssignmentMode       string                  `json:"egressAssignmentMode,omitempty"`
 	ModelSyncFailed            bool                    `json:"modelSyncFailed,omitempty"`
 	Billing                    *billingResponse        `json:"billing,omitempty"`
 	Quota                      quotaResponse           `json:"quota"`
@@ -366,7 +382,11 @@ type quotaResponse struct {
 
 func (h *Handler) list(c *gin.Context) {
 	page, pageSize := pagination(c)
-	values, total, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("search"), accountapp.ListFilter{Provider: c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Renewal: c.Query("renewal"), Risk: c.Query("risk"), Sort: repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))}})
+	values, total, err := h.service.List(c.Request.Context(), page, pageSize, c.Query("search"), accountapp.ListFilter{
+		Provider: c.Query("provider"), QuotaType: c.Query("type"), Status: c.Query("status"), Egress: c.Query("egress"),
+		Renewal: c.Query("renewal"), Risk: c.Query("risk"), Agreement: c.Query("agreement"), Association: c.Query("association"),
+		Sort: repository.SortQuery{Field: c.Query("sortBy"), Direction: repository.SortDirection(c.Query("sortOrder"))},
+	})
 	if errors.Is(err, accountapp.ErrInvalidFilter) {
 		response.Error(c, http.StatusBadRequest, "invalidFilter", err.Error())
 		return
@@ -439,12 +459,52 @@ func (h *Handler) batchDelete(c *gin.Context) {
 	if !h.validateProviderIDs(c, ids, request.Provider) {
 		return
 	}
-	deleted, err := h.service.BatchDelete(c.Request.Context(), ids)
+	targets, err := parseLinkedDeleteTargets(request.LinkedDeleteTargets)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidLinkedDeleteTargets", err.Error())
+		return
+	}
+	result, err := h.service.BatchDeleteWithLinked(c.Request.Context(), accountdomain.Provider(request.Provider), ids, targets)
 	if err != nil {
 		h.writeServiceError(c, "accountBatchDeleteFailed", err, http.StatusInternalServerError, "批量删除账号失败")
 		return
 	}
-	response.Success(c, http.StatusOK, gin.H{"deleted": deleted})
+	response.Success(c, http.StatusOK, newAccountDeleteResponse(result))
+}
+
+func (h *Handler) previewDeletion(c *gin.Context) {
+	var request deletionPreviewRequest
+	if c.ShouldBindJSON(&request) != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	ids, err := parseIDs(request.IDs)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidId", err.Error())
+		return
+	}
+	if !h.validateProviderIDs(c, ids, request.Provider) {
+		return
+	}
+	targets, err := parseLinkedDeleteTargets(request.LinkedDeleteTargets)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidLinkedDeleteTargets", err.Error())
+		return
+	}
+	resolution, err := h.service.PreviewLinkedDelete(c.Request.Context(), accountdomain.Provider(request.Provider), ids, targets)
+	if err != nil {
+		h.writeServiceError(c, "accountDeletionPreviewFailed", err, http.StatusInternalServerError, "预览删除账号失败")
+		return
+	}
+	linked := gin.H{}
+	for provider, count := range resolution.LinkedByProvider {
+		linked[string(provider)] = count
+	}
+	response.Success(c, http.StatusOK, gin.H{
+		"rootCount":        len(resolution.RootIDs),
+		"linkedByProvider": linked,
+		"total":            len(resolution.FinalIDs),
+	})
 }
 
 func (h *Handler) batchRefreshBilling(c *gin.Context) {
@@ -473,18 +533,98 @@ func (h *Handler) batchRefreshBilling(c *gin.Context) {
 	response.Success(c, http.StatusOK, gin.H{"succeeded": succeeded, "failed": failed})
 }
 
+func (h *Handler) batchResetQuota(c *gin.Context) {
+	var request batchDeleteRequest
+	if c.ShouldBindJSON(&request) != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	ids, err := parseIDs(request.IDs)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidId", err.Error())
+		return
+	}
+	if request.Provider != string(accountdomain.ProviderBuild) {
+		response.Error(c, http.StatusBadRequest, "invalidProvider", "仅 Grok Build 账号支持手动重置额度状态")
+		return
+	}
+	reset, err := h.service.BatchResetQuotaState(c.Request.Context(), ids)
+	if err != nil {
+		h.writeServiceError(c, "quotaBatchResetFailed", err, http.StatusInternalServerError, "批量重置额度状态失败")
+		return
+	}
+	response.Success(c, http.StatusOK, gin.H{"reset": reset})
+}
+
+func (h *Handler) resetAllBuildQuota(c *gin.Context) {
+	reset, err := h.service.ResetAllBuildQuotaState(c.Request.Context())
+	if err != nil {
+		h.writeServiceError(c, "quotaResetFailed", err, http.StatusInternalServerError, "重置全部 Grok Build 额度状态失败")
+		return
+	}
+	response.Success(c, http.StatusOK, gin.H{"reset": reset})
+}
+
 func (h *Handler) cleanup(c *gin.Context) {
 	var request accountCleanupRequest
 	if c.ShouldBindJSON(&request) != nil {
 		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
 		return
 	}
-	deleted, err := h.service.CleanupAccounts(c.Request.Context(), accountdomain.Provider(request.Provider), request.Statuses)
+	targets, err := parseLinkedDeleteTargets(request.LinkedDeleteTargets)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidLinkedDeleteTargets", err.Error())
+		return
+	}
+	result, err := h.service.CleanupAccounts(c.Request.Context(), accountdomain.Provider(request.Provider), request.Statuses, targets)
 	if err != nil {
 		h.writeServiceError(c, "accountCleanupFailed", err, http.StatusInternalServerError, "清理账号失败")
 		return
 	}
-	response.Success(c, http.StatusOK, gin.H{"deleted": deleted})
+	byProvider := gin.H{}
+	for provider, count := range result.DeletedByProvider {
+		byProvider[string(provider)] = count
+	}
+	response.Success(c, http.StatusOK, gin.H{
+		"deleted":           result.Deleted,
+		"rootsDeleted":      result.RootsDeleted,
+		"linkedDeleted":     result.LinkedDeleted,
+		"skipped":           result.Skipped,
+		"deletedByProvider": byProvider,
+	})
+}
+
+// cleanupPreview returns root and linked-peer counts for the cleanup dialog.
+func (h *Handler) cleanupPreview(c *gin.Context) {
+	var request accountCleanupRequest
+	if c.ShouldBindJSON(&request) != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	targets, err := parseLinkedDeleteTargets(request.LinkedDeleteTargets)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidLinkedDeleteTargets", err.Error())
+		return
+	}
+	preview, err := h.service.PreviewCleanup(c.Request.Context(), accountdomain.Provider(request.Provider), request.Statuses, targets)
+	if err != nil {
+		h.writeServiceError(c, "accountCleanupPreviewFailed", err, http.StatusInternalServerError, "预览清理账号失败")
+		return
+	}
+	rootsByStatus := gin.H{}
+	for status, count := range preview.RootsByStatus {
+		rootsByStatus[status] = count
+	}
+	linked := gin.H{}
+	for provider, count := range preview.LinkedByProvider {
+		linked[string(provider)] = count
+	}
+	response.Success(c, http.StatusOK, gin.H{
+		"rootsByStatus":    rootsByStatus,
+		"rootCount":        preview.RootCount,
+		"linkedByProvider": linked,
+		"total":            preview.Total,
+	})
 }
 
 func (h *Handler) batchRefreshQuotas(c *gin.Context) {
@@ -920,11 +1060,11 @@ func writeAccountEvent(c *gin.Context, event string, value any) error {
 }
 
 func (h *Handler) importFile(c *gin.Context, providerValue accountdomain.Provider) {
-	fileDescription := "账号凭据 JSON"
+	fileDescription := "账号凭据 JSON 或逐行 JSON 文本"
 	if providerValue == accountdomain.ProviderWeb {
-		fileDescription = "Grok Web JSON 或 SSO 文本"
+		fileDescription = "Grok Web JSON、逐行 JSON 或 SSO 文本"
 	} else if providerValue == accountdomain.ProviderConsole {
-		fileDescription = "Grok Console JSON 或 SSO 文本"
+		fileDescription = "Grok Console JSON、逐行 JSON 或 SSO 文本"
 	}
 	documents, ok := readAccountImportDocuments(c, fileDescription)
 	if !ok {
@@ -1074,11 +1214,80 @@ func (h *Handler) delete(c *gin.Context) {
 	if !ok {
 		return
 	}
+	var request struct {
+		Provider            string   `json:"provider"`
+		LinkedDeleteTargets []string `json:"linkedDeleteTargets"`
+	}
+	// Empty body = legacy single-account delete. Non-empty body must bind cleanly
+	// so a truncated/malformed linked-delete request cannot silently drop targets.
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+		return
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &request); err != nil {
+			response.Error(c, http.StatusBadRequest, "invalidRequest", "请求参数无效")
+			return
+		}
+	}
+	targets, err := parseLinkedDeleteTargets(request.LinkedDeleteTargets)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalidLinkedDeleteTargets", err.Error())
+		return
+	}
+	if len(targets) > 0 {
+		if request.Provider == "" {
+			response.Error(c, http.StatusBadRequest, "invalidProvider", "删除关联账号时必须指定 provider")
+			return
+		}
+		result, err := h.service.DeleteWithLinked(c.Request.Context(), accountdomain.Provider(request.Provider), id, targets)
+		if err != nil {
+			h.writeServiceError(c, "accountDeleteFailed", err, http.StatusInternalServerError, "删除账号失败")
+			return
+		}
+		response.Success(c, http.StatusOK, newAccountDeleteResponse(result))
+		return
+	}
 	if err := h.service.Delete(c.Request.Context(), id); err != nil {
 		h.writeServiceError(c, "accountDeleteFailed", err, http.StatusInternalServerError, "删除账号失败")
 		return
 	}
 	response.Success(c, http.StatusOK, gin.H{"deleted": true})
+}
+
+func parseLinkedDeleteTargets(values []string) ([]accountdomain.Provider, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	out := make([]accountdomain.Provider, 0, len(values))
+	seen := map[accountdomain.Provider]struct{}{}
+	for _, value := range values {
+		provider := accountdomain.Provider(strings.TrimSpace(value))
+		if !provider.IsValid() {
+			return nil, fmt.Errorf("关联删除目标无效")
+		}
+		if _, ok := seen[provider]; ok {
+			continue
+		}
+		seen[provider] = struct{}{}
+		out = append(out, provider)
+	}
+	return out, nil
+}
+
+func newAccountDeleteResponse(result accountapp.AccountDeleteResult) gin.H {
+	byProvider := gin.H{}
+	for provider, count := range result.DeletedByProvider {
+		byProvider[string(provider)] = count
+	}
+	return gin.H{
+		"deleted":           result.Deleted,
+		"rootsDeleted":      result.RootsDeleted,
+		"linkedDeleted":     result.LinkedDeleted,
+		"skipped":           result.Skipped,
+		"deletedByProvider": byProvider,
+	}
 }
 
 // writeServiceError 仅暴露明确的账号业务错误，未知内部错误使用稳定文案。
@@ -1231,6 +1440,8 @@ func newAccountResponse(value accountapp.View) accountResponse {
 		BuildSuperEntitled:         c.BuildSuperEntitled && c.Provider == accountdomain.ProviderBuild,
 		BuildRouteMode:             string(buildRouteMode),
 		BuildBotFlagged:            value.BuildBotFlagged && c.Provider == accountdomain.ProviderBuild,
+		EgressNodeID:               c.EgressNodeID,
+		EgressAssignmentMode:       string(c.EgressAssignmentMode),
 		Quota:                      newQuotaResponse(value.Quota), QuotaWindows: make([]quotaWindowResponse, 0, len(value.QuotaWindows)),
 	}
 	for _, linked := range c.LinkedAccounts {

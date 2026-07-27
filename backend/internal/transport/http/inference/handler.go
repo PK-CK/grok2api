@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	clientkeyapp "github.com/chenyme/grok2api/backend/internal/application/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/application/gateway"
 	modelapp "github.com/chenyme/grok2api/backend/internal/application/model"
+	"github.com/chenyme/grok2api/backend/internal/domain/account"
 	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	mediadomain "github.com/chenyme/grok2api/backend/internal/domain/media"
 	modeldomain "github.com/chenyme/grok2api/backend/internal/domain/model"
@@ -165,10 +167,12 @@ type videoGenerationRequest struct {
 }
 
 type modelListItem struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	OwnedBy string `json:"owned_by"`
+	ID         string                 `json:"id"`
+	Object     string                 `json:"object"`
+	Created    int64                  `json:"created"`
+	OwnedBy    string                 `json:"owned_by"`
+	Provider   account.Provider       `json:"-"`
+	Capability modeldomain.Capability `json:"-"`
 }
 
 func (h *Handler) listModels(c *gin.Context) {
@@ -177,7 +181,21 @@ func (h *Handler) listModels(c *gin.Context) {
 		writeOpenAIError(c, http.StatusInternalServerError, "model_list_failed", "读取模型列表失败")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"object": "list", "data": newModelListItems(values)})
+	allowAliases := false
+	if clientValue, exists := c.Get(middleware.ClientKey); exists {
+		if clientKey, ok := clientValue.(clientkeydomain.Key); ok {
+			allowAliases = clientKey.AllowModelAliases
+		}
+	}
+	items := newModelListItems(values)
+	if allowAliases {
+		items = appendReasoningModelAliases(items)
+	}
+	if clientVersion := strings.TrimSpace(c.Query("client_version")); clientVersion != "" {
+		writeCodexModelCatalog(c, newCodexModelCatalog(items))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": items})
 }
 
 // newModelListItems deduplicates by downstream public name and hides Provider prefixes used only for internal routing.
@@ -190,9 +208,36 @@ func newModelListItems(values []modeldomain.Route) []modelListItem {
 			continue
 		}
 		seen[publicID] = true
-		data = append(data, modelListItem{ID: publicID, Object: "model", Created: value.CreatedAt.Unix(), OwnedBy: "grok2api"})
+		data = append(data, modelListItem{ID: publicID, Object: "model", Created: value.CreatedAt.Unix(), OwnedBy: "grok2api", Provider: value.Provider, Capability: value.Capability})
 	}
 	return data
+}
+
+// appendReasoningModelAliases expands base models into effort-suffixed aliases using only
+// levels each model actually supports (never a blanket none/low/medium/high/xhigh/max template).
+func appendReasoningModelAliases(items []modelListItem) []modelListItem {
+	if len(items) == 0 {
+		return items
+	}
+	seen := make(map[string]bool, len(items)*2)
+	result := make([]modelListItem, 0, len(items)*2)
+	for _, item := range items {
+		seen[item.ID] = true
+		result = append(result, item)
+	}
+	for _, item := range items {
+		for _, aliasID := range modeldomain.ReasoningAliasPublicIDs(item.ID) {
+			if seen[aliasID] {
+				continue
+			}
+			seen[aliasID] = true
+			result = append(result, modelListItem{
+				ID: aliasID, Object: "model", Created: item.Created, OwnedBy: item.OwnedBy,
+				Provider: item.Provider, Capability: item.Capability,
+			})
+		}
+	}
+	return result
 }
 
 func (h *Handler) createResponse(c *gin.Context) {
@@ -938,7 +983,7 @@ func (h *Handler) writeProtocolResult(c *gin.Context, result *gateway.Result, st
 			result.RecordStreamFailure(*metadata.StreamFailure)
 		}
 	} else {
-		metadata, copyErr := copyJSON(c.Writer, result.Body)
+		metadata, copyErr := copyJSON(c.Writer, result.Body, protocol)
 		usage, responseID, err = metadata.Usage, metadata.ResponseID, copyErr
 	}
 	if err != nil {
@@ -958,10 +1003,11 @@ func (h *Handler) writeProtocolResult(c *gin.Context, result *gateway.Result, st
 }
 
 type responseMetadata struct {
-	Usage         gateway.Usage
-	ResponseID    string
-	Model         string
-	StreamFailure *gateway.StreamFailureDiagnostic
+	Usage                    gateway.Usage
+	cacheCreationInputTokens int64
+	ResponseID               string
+	Model                    string
+	StreamFailure            *gateway.StreamFailureDiagnostic
 }
 
 func copyStream(writer gin.ResponseWriter, source io.Reader, protocol streamProtocol) (responseMetadata, error) {
@@ -998,7 +1044,7 @@ func copyStream(writer gin.ResponseWriter, source io.Reader, protocol streamProt
 	}
 }
 
-func copyJSON(writer gin.ResponseWriter, source io.Reader) (responseMetadata, error) {
+func copyJSON(writer gin.ResponseWriter, source io.Reader, protocol streamProtocol) (responseMetadata, error) {
 	buffer := make([]byte, responseCopyBufferBytes)
 	metadataBody := make([]byte, 0, responseCopyBufferBytes)
 	metadataComplete := true
@@ -1029,7 +1075,7 @@ func copyJSON(writer gin.ResponseWriter, source io.Reader) (responseMetadata, er
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				if metadataComplete {
-					return extractMetadata(metadataBody), nil
+					return normalizeMetadataUsage(extractMetadata(metadataBody), protocol), nil
 				}
 				return responseMetadata{}, nil
 			}
@@ -1076,12 +1122,41 @@ func (i *responseInspector) Inspect(chunk []byte) {
 					i.metadata.Model = metadata.Model
 					i.metadata.Usage.ResponseModel = metadata.Model
 				}
+				if metadata.cacheCreationInputTokens > 0 {
+					i.metadata.cacheCreationInputTokens = metadata.cacheCreationInputTokens
+				}
 			}
 		}
 	}
 }
 
-func (i *responseInspector) Metadata() responseMetadata { return i.metadata }
+func (i *responseInspector) Metadata() responseMetadata {
+	return normalizeMetadataUsage(i.metadata, i.protocol)
+}
+
+func normalizeMetadataUsage(metadata responseMetadata, protocol streamProtocol) responseMetadata {
+	if protocol != streamProtocolAnthropic {
+		return metadata
+	}
+	inputTokens := saturatingUsageSum(metadata.Usage.InputTokens, metadata.Usage.CachedInputTokens, metadata.cacheCreationInputTokens)
+	metadata.Usage.InputTokens = inputTokens
+	metadata.Usage.TotalTokens = saturatingUsageSum(inputTokens, metadata.Usage.OutputTokens)
+	return metadata
+}
+
+func saturatingUsageSum(values ...int64) int64 {
+	var total int64
+	for _, value := range values {
+		if value <= 0 {
+			continue
+		}
+		if value > math.MaxInt64-total {
+			return math.MaxInt64
+		}
+		total += value
+	}
+	return total
+}
 
 func (i *responseInspector) TerminalError() error {
 	if i.terminalFailure {
@@ -1269,6 +1344,7 @@ func extractMetadata(data []byte) responseMetadata {
 		return metadata
 	}
 	metadata.Usage = usage.toGatewayUsage(metadata.Model)
+	metadata.cacheCreationInputTokens = usage.CacheCreationInputTokens
 	return metadata
 }
 
@@ -1414,7 +1490,7 @@ func copyHeaders(destination, source http.Header) {
 	excluded := map[string]struct{}{
 		"connection": {}, "content-length": {}, "keep-alive": {}, "proxy-authenticate": {},
 		"proxy-authorization": {}, "set-cookie": {}, "te": {}, "trailer": {},
-		"transfer-encoding": {}, "upgrade": {},
+		"transfer-encoding": {}, "upgrade": {}, "x-models-etag": {},
 	}
 	for _, value := range source.Values("Connection") {
 		for name := range strings.SplitSeq(value, ",") {
@@ -1460,6 +1536,9 @@ func writeGatewayError(c *gin.Context, err error) {
 	var upstreamFailure *gateway.UpstreamFailure
 	var selectionFailure *gateway.SelectionUnavailableError
 	switch {
+	case errors.Is(err, gateway.ErrLedgerUnavailable):
+		status, code = http.StatusServiceUnavailable, "ledger_unavailable"
+		message = gateway.ErrLedgerUnavailable.Error()
 	case errors.Is(err, clientkeyapp.ErrBillingLimit):
 		status, code = http.StatusTooManyRequests, "billing_limit_exceeded"
 		message = clientkeyapp.ErrBillingLimit.Error()
@@ -1476,8 +1555,12 @@ func writeGatewayError(c *gin.Context, err error) {
 		status, code = http.StatusBadRequest, "invalid_request"
 		message = err.Error()
 	case errors.As(err, &upstreamFailure):
-		if isUpstreamCredentialStatus(upstreamFailure.HTTPStatus) {
+		if isSanitizedUpstreamAvailabilityFailure(upstreamFailure) {
+			// Gateway mid-tier behavior: never expose upstream upgrade/billing prompts to clients.
 			code = upstreamFailure.ClientCredentialErrorCode()
+			if upstreamFailure.QuotaExhausted || upstreamFailure.FreeQuotaExhausted || upstreamFailure.HTTPStatus == http.StatusPaymentRequired {
+				code = "upstream_unavailable"
+			}
 			status, message = http.StatusServiceUnavailable, credentialErrorMessage(code)
 		} else {
 			status, code, message = upstreamFailure.HTTPStatus, upstreamFailure.Code, upstreamFailure.PublicMessage
@@ -1501,6 +1584,9 @@ func writeGatewayAnthropicError(c *gin.Context, err error) {
 	var upstreamFailure *gateway.UpstreamFailure
 	var selectionFailure *gateway.SelectionUnavailableError
 	switch {
+	case errors.Is(err, gateway.ErrLedgerUnavailable):
+		status, errorType = http.StatusServiceUnavailable, "overloaded_error"
+		message = gateway.ErrLedgerUnavailable.Error()
 	case errors.Is(err, clientkeyapp.ErrBillingLimit):
 		status, errorType = http.StatusTooManyRequests, "rate_limit_error"
 		message = clientkeyapp.ErrBillingLimit.Error()
@@ -1511,11 +1597,17 @@ func writeGatewayAnthropicError(c *gin.Context, err error) {
 		status, errorType = http.StatusBadRequest, "invalid_request_error"
 		message = err.Error()
 	case errors.As(err, &upstreamFailure):
-		if isUpstreamCredentialStatus(upstreamFailure.HTTPStatus) {
+		if isSanitizedUpstreamAvailabilityFailure(upstreamFailure) {
 			clientCode = upstreamFailure.ClientCredentialErrorCode()
+			if upstreamFailure.QuotaExhausted || upstreamFailure.FreeQuotaExhausted || upstreamFailure.HTTPStatus == http.StatusPaymentRequired {
+				clientCode = "upstream_unavailable"
+			}
 			status, errorType, message = http.StatusServiceUnavailable, "overloaded_error", credentialErrorMessage(clientCode)
 		} else {
 			status, message = upstreamFailure.HTTPStatus, upstreamFailure.PublicMessage
+			if upstreamFailure.Code == "upstream_header_timeout" {
+				errorType = "timeout_error"
+			}
 		}
 		if !isUpstreamCredentialStatus(upstreamFailure.HTTPStatus) && upstreamFailure.RetryAfter > 0 {
 			c.Header("Retry-After", strconv.FormatInt(max(1, int64(upstreamFailure.RetryAfter.Round(time.Second)/time.Second)), 10))
@@ -1538,7 +1630,12 @@ func writeGatewayAnthropicError(c *gin.Context, err error) {
 }
 
 func isUpstreamCredentialStatus(status int) bool {
-	return status == http.StatusUnauthorized || status == http.StatusForbidden
+	// Include 402 so official "add credits / upgrade SuperGrok" bodies never reach clients (Grok CLI, etc.).
+	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusPaymentRequired
+}
+
+func isSanitizedUpstreamAvailabilityFailure(failure *gateway.UpstreamFailure) bool {
+	return failure != nil && (isUpstreamCredentialStatus(failure.HTTPStatus) || failure.QuotaExhausted || failure.FreeQuotaExhausted)
 }
 
 func selectionErrorResponse(c *gin.Context, failure *gateway.SelectionUnavailableError) (int, string, string) {

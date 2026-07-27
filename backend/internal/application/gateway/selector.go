@@ -17,12 +17,13 @@ import (
 )
 
 type accountLease struct {
-	Credential     account.Credential
-	Billing        *account.Billing
-	QuotaProbe     bool
-	QuotaProbeKind account.QuotaRecoveryKind
-	QuotaMode      string
-	release        func()
+	Credential          account.Credential
+	Billing             *account.Billing
+	QuotaProbe          bool
+	QuotaProbeKind      account.QuotaRecoveryKind
+	QuotaMode           string
+	selectorObservation *selectorLeaseObservation
+	release             func()
 }
 
 const quotaProbeLease = 5 * time.Minute
@@ -33,15 +34,61 @@ const maxConcurrencySnapshots = 256
 
 const modelAccessDeniedCooldown = 5 * time.Minute
 
+const defaultFreeQuotaRecoveryPause = 24 * time.Hour
+
+type quotaRecoveryHints struct {
+	Billing *account.Billing
+}
+
 type candidateSnapshot struct {
 	values    []account.RoutingCandidate
+	byAccount map[uint64]int
 	expiresAt time.Time
+}
+
+func newCandidateSnapshot(values []account.RoutingCandidate, expiresAt time.Time) candidateSnapshot {
+	byAccount := make(map[uint64]int, len(values))
+	for index, value := range values {
+		if _, exists := byAccount[value.Credential.ID]; !exists {
+			byAccount[value.Credential.ID] = index
+		}
+	}
+	return candidateSnapshot{values: values, byAccount: byAccount, expiresAt: expiresAt}
 }
 
 type candidateCacheKey struct {
 	provider      account.Provider
+	modelRouteID  uint64
 	upstreamModel string
 	quotaMode     string
+}
+
+type routingBaseCacheKey struct {
+	provider  account.Provider
+	quotaMode string
+}
+
+type routingOverlayCacheKey struct {
+	provider      account.Provider
+	modelRouteID  uint64
+	upstreamModel string
+}
+
+type routingLayerVersion struct {
+	global   uint64
+	provider uint64
+}
+
+type routingBaseSnapshot struct {
+	values    []account.RoutingAccountBase
+	version   routingLayerVersion
+	expiresAt time.Time
+}
+
+type routingOverlaySnapshot struct {
+	value     account.RoutingOverlaySnapshot
+	version   routingLayerVersion
+	expiresAt time.Time
 }
 
 type SelectionUnavailableReason string
@@ -82,31 +129,59 @@ func (e *SelectionUnavailableError) Error() string {
 }
 
 func (l *accountLease) Release() {
-	if l != nil && l.release != nil {
+	if l == nil {
+		return
+	}
+	if l.selectorObservation != nil {
+		l.selectorObservation.completeRelease()
+	}
+	if l.release != nil {
 		l.release()
 		l.release = nil
 	}
 }
 
+func (l *accountLease) markSelectorUpstreamStarted() {
+	if l != nil && l.selectorObservation != nil {
+		l.selectorObservation.upstreamStarted.Store(true)
+	}
+}
+
+func (l *accountLease) completeSelectorObservation(success bool) {
+	if l != nil && l.selectorObservation != nil {
+		l.selectorObservation.complete(success)
+	}
+}
+
 // Selector 实现可替换的 balanced 账号选择策略。
 type Selector struct {
-	accounts             repository.AccountRepository
-	concurrency          repository.ConcurrencyLimiter
-	sticky               repository.StickySessionRepository
-	stickyTTL            time.Duration
-	cooldownBase         time.Duration
-	cooldownMax          time.Duration
-	capacityWait         time.Duration
-	preferFreeBuild      bool
-	mu                   sync.Mutex
-	leaseWakeMu          sync.Mutex
-	leaseWake            chan struct{}
-	lastSelectedAt       map[uint64]time.Time
-	lastSuccessAt        map[uint64]time.Time
-	candidates           map[candidateCacheKey]candidateSnapshot
-	candidateLoads       singleflight.Group
-	concurrencySnapshots *resultcache.Cache[[32]byte, map[string]int]
-	tierOrders           interface {
+	accounts               repository.AccountRepository
+	concurrency            repository.ConcurrencyLimiter
+	sticky                 repository.StickySessionRepository
+	stickyTTL              time.Duration
+	cooldownBase           time.Duration
+	cooldownMax            time.Duration
+	capacityWait           time.Duration
+	preferFreeBuild        bool
+	segmentedConfig        segmentedSelectorConfig
+	segmentedState         segmentedSelectorState
+	configMu               sync.RWMutex
+	candidateMu            sync.Mutex
+	selectionMu            sync.RWMutex
+	leaseWakeMu            sync.Mutex
+	leaseWake              chan struct{}
+	lastSelectedAt         map[uint64]time.Time
+	lastSuccessAt          map[uint64]time.Time
+	candidates             map[candidateCacheKey]candidateSnapshot
+	routingBases           map[routingBaseCacheKey]routingBaseSnapshot
+	routingOverlays        map[routingOverlayCacheKey]routingOverlaySnapshot
+	baseGlobalVersion      uint64
+	overlayGlobalVersion   uint64
+	baseProviderVersion    map[account.Provider]uint64
+	overlayProviderVersion map[account.Provider]uint64
+	candidateLoads         singleflight.Group
+	concurrencySnapshots   *resultcache.Cache[[32]byte, map[string]int]
+	tierOrders             interface {
 		TierOrder(account.Provider, string) []account.WebTier
 	}
 }
@@ -118,37 +193,52 @@ func NewSelector(accounts repository.AccountRepository, concurrency repository.C
 	if len(capacityWait) > 0 && capacityWait[0] > 0 {
 		wait = capacityWait[0]
 	}
-	return &Selector{accounts: accounts, concurrency: concurrency, sticky: sticky, tierOrders: tierOrders, stickyTTL: stickyTTL, cooldownBase: cooldownBase, cooldownMax: cooldownMax, capacityWait: wait, leaseWake: make(chan struct{}), lastSelectedAt: make(map[uint64]time.Time), lastSuccessAt: make(map[uint64]time.Time), candidates: make(map[candidateCacheKey]candidateSnapshot), concurrencySnapshots: resultcache.New[[32]byte, map[string]int](maxConcurrencySnapshots, concurrencySnapshotTTL)}
+	return &Selector{accounts: accounts, concurrency: concurrency, sticky: sticky, tierOrders: tierOrders, stickyTTL: stickyTTL, cooldownBase: cooldownBase, cooldownMax: cooldownMax, capacityWait: wait, leaseWake: make(chan struct{}), lastSelectedAt: make(map[uint64]time.Time), lastSuccessAt: make(map[uint64]time.Time), candidates: make(map[candidateCacheKey]candidateSnapshot), routingBases: make(map[routingBaseCacheKey]routingBaseSnapshot), routingOverlays: make(map[routingOverlayCacheKey]routingOverlaySnapshot), baseProviderVersion: make(map[account.Provider]uint64), overlayProviderVersion: make(map[account.Provider]uint64), concurrencySnapshots: resultcache.New[[32]byte, map[string]int](maxConcurrencySnapshots, concurrencySnapshotTTL)}
 }
 
 func (s *Selector) UpdateConfig(stickyTTL, cooldownBase, cooldownMax time.Duration, capacityWait ...time.Duration) {
-	s.mu.Lock()
+	s.configMu.Lock()
 	s.stickyTTL = stickyTTL
 	s.cooldownBase = cooldownBase
 	s.cooldownMax = cooldownMax
 	if len(capacityWait) > 0 {
 		s.capacityWait = max(time.Duration(0), capacityWait[0])
 	}
-	s.mu.Unlock()
+	s.configMu.Unlock()
 }
 
 // UpdatePreferFreeBuild 热更新 Build Free 账号优先策略。
 func (s *Selector) UpdatePreferFreeBuild(value bool) {
-	s.mu.Lock()
+	s.configMu.Lock()
 	s.preferFreeBuild = value
-	s.mu.Unlock()
+	s.configMu.Unlock()
+}
+
+// UpdateSegmentedSelector changes the large-pool bounded planner policy.
+func (s *Selector) UpdateSegmentedSelector(enabled bool, minCandidates, windowSize int) {
+	s.configMu.Lock()
+	s.segmentedConfig = normalizeSegmentedSelectorConfig(segmentedSelectorConfig{
+		enabled: enabled, minCandidates: minCandidates, windowSize: windowSize,
+	})
+	s.configMu.Unlock()
 }
 
 func (s *Selector) routingConfig() (time.Duration, time.Duration, time.Duration, time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
 	return s.stickyTTL, s.cooldownBase, s.cooldownMax, s.capacityWait
 }
 
-func (s *Selector) Acquire(ctx context.Context, provider account.Provider, upstreamModel, quotaMode, affinityKey string, excluded map[uint64]bool, allowQuotaProbe bool) (*accountLease, error) {
+func (s *Selector) preferFreeBuildEnabled() bool {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.preferFreeBuild
+}
+
+func (s *Selector) Acquire(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel, quotaMode, affinityKey string, excluded map[uint64]bool, allowQuotaProbe bool) (*accountLease, error) {
 	now := time.Now().UTC()
 	stickyKey := stickySessionKey(affinityKey)
-	values, err := s.loadCandidates(ctx, provider, upstreamModel, quotaMode, now)
+	values, err := s.loadCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode, now)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +394,12 @@ func (s *Selector) Acquire(ctx context.Context, provider account.Provider, upstr
 		}
 		return nil, &SelectionUnavailableError{Reason: SelectionSaturated, RetryAfter: time.Second}
 	}
+	if stickyKey == "" {
+		activeRequest := s.nextSegmentedActiveRequest(provider, upstreamModel, quotaMode, len(normalCandidates))
+		if activeRequest != nil {
+			return s.acquireSegmentedCandidates(ctx, values, normalCandidates, quotaMode, s.resolveTierOrder(provider, upstreamModel), *activeRequest)
+		}
+	}
 	_, _, _, capacityWait := s.routingConfig()
 	waitDeadline := time.Now().Add(capacityWait)
 	for {
@@ -389,9 +485,9 @@ func isSelectionUnavailable(err error, reason SelectionUnavailableReason) bool {
 }
 
 // AcquirePinned 为 previous_response_id 等账号归属请求获取指定账号租约。
-func (s *Selector) AcquirePinned(ctx context.Context, provider account.Provider, accountID uint64, upstreamModel, quotaMode string, inference bool) (*accountLease, error) {
+func (s *Selector) AcquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference bool) (*accountLease, error) {
 	now := time.Now().UTC()
-	values, err := s.loadCandidates(ctx, provider, upstreamModel, quotaMode, now)
+	values, err := s.loadCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode, now)
 	if err != nil {
 		return nil, err
 	}
@@ -474,14 +570,14 @@ func (s *Selector) MarkSuccess(ctx context.Context, credential account.Credentia
 func (s *Selector) markSuccess(ctx context.Context, credential account.Credential, quotaProbe bool) {
 	now := time.Now().UTC()
 	persist := credential.FailureCount > 0 || credential.CooldownUntil != nil || credential.LastError != ""
-	s.mu.Lock()
+	s.selectionMu.Lock()
 	if last := s.lastSuccessAt[credential.ID]; last.IsZero() || now.Sub(last) >= successPersistInterval {
 		persist = true
 	}
 	if persist {
 		s.lastSuccessAt[credential.ID] = now
 	}
-	s.mu.Unlock()
+	s.selectionMu.Unlock()
 	if persist {
 		_ = s.accounts.UpdateHealth(ctx, credential.ID, 0, nil, "", true)
 	}
@@ -495,7 +591,11 @@ func (s *Selector) markSuccess(ctx context.Context, credential account.Credentia
 
 func (s *Selector) MarkFreeQuotaExhausted(ctx context.Context, credential account.Credential, used, limit int64) {
 	now := time.Now().UTC()
-	nextProbeAt := now.Add(24 * time.Hour)
+	nextProbeAt := now.Add(defaultFreeQuotaRecoveryPause)
+	s.markFreeQuotaExhaustedAt(ctx, credential, used, limit, now, nextProbeAt)
+}
+
+func (s *Selector) markFreeQuotaExhaustedAt(ctx context.Context, credential account.Credential, used, limit int64, now, nextProbeAt time.Time) {
 	_ = s.accounts.SaveQuotaRecovery(ctx, account.QuotaRecovery{
 		AccountID: credential.ID, Kind: account.QuotaRecoveryKindFree, Status: account.QuotaRecoveryStatusExhausted,
 		ConfirmedUsed: used, ConfirmedLimit: limit, ExhaustedAt: &now,
@@ -505,19 +605,22 @@ func (s *Selector) MarkFreeQuotaExhausted(ctx context.Context, credential accoun
 	s.invalidateCandidates(credential.Provider)
 }
 
-func (s *Selector) MarkModelQuotaExhausted(ctx context.Context, credential account.Credential, upstreamModel string, retryAfter time.Duration) {
+func (s *Selector) MarkModelQuotaExhausted(ctx context.Context, credential account.Credential, billing *account.Billing, upstreamModel string, retryAfter time.Duration) {
 	upstreamModel = strings.TrimSpace(upstreamModel)
 	if upstreamModel == "" {
 		s.MarkFreeQuotaExhausted(ctx, credential, 0, 0)
 		return
 	}
-	if retryAfter <= 0 {
-		retryAfter = 24 * time.Hour
+	knownFreeBuild := (account.RoutingCandidate{Credential: credential, Billing: billing}).IsKnownFreeBuild()
+	if knownFreeBuild || retryAfter <= 0 {
+		retryAfter = defaultFreeQuotaRecoveryPause
 	}
 	until := time.Now().UTC().Add(retryAfter)
 	_ = s.accounts.UpsertModelQuotaBlock(ctx, account.ModelQuotaBlock{
 		AccountID: credential.ID, UpstreamModel: upstreamModel, Reason: "model_quota_depleted", CooldownUntil: until, UpdatedAt: time.Now().UTC(),
 	})
+	// The model block makes affected bindings ineligible and they are rebound on
+	// the next request. Preserve unrelated model/session affinity for this account.
 	s.invalidateCandidates(credential.Provider)
 }
 
@@ -540,23 +643,23 @@ func (s *Selector) MarkModelAccessDenied(ctx context.Context, credential account
 	s.invalidateCandidates(credential.Provider)
 }
 
-// MarkPaidQuotaExhausted 使用已知真实账期将付费账号移出号池，到期后才允许 Billing 探测。
-func (s *Selector) MarkPaidQuotaExhausted(ctx context.Context, credential account.Credential, billing *account.Billing) bool {
-	if billing == nil || !billing.IsPaid() {
-		return false
-	}
-	periodEnd, ok := billing.PeriodEnd()
-	if !ok {
-		return false
-	}
+// MarkPaymentQuotaExhausted removes a spending-limited account from routing.
+// Paid accounts follow their upstream billing period; Free or unknown accounts
+// use the fixed local recovery window.
+func (s *Selector) MarkPaymentQuotaExhausted(ctx context.Context, credential account.Credential, hints quotaRecoveryHints) {
 	now := time.Now().UTC()
-	_ = s.accounts.SaveQuotaRecovery(ctx, account.QuotaRecovery{
-		AccountID: credential.ID, Kind: account.QuotaRecoveryKindPaid, Status: account.QuotaRecoveryStatusExhausted,
-		ExhaustedAt: &now, NextProbeAt: &periodEnd, LastConfirmedAt: &now, UpdatedAt: now,
-	})
-	_ = s.sticky.DeleteByAccount(ctx, credential.ID)
-	s.invalidateCandidates(credential.Provider)
-	return true
+	if hints.Billing != nil && hints.Billing.IsPaid() {
+		if periodEnd, ok := hints.Billing.PeriodEnd(); ok && periodEnd.After(now) {
+			_ = s.accounts.SaveQuotaRecovery(ctx, account.QuotaRecovery{
+				AccountID: credential.ID, Kind: account.QuotaRecoveryKindPaid, Status: account.QuotaRecoveryStatusExhausted,
+				ExhaustedAt: &now, NextProbeAt: &periodEnd, LastConfirmedAt: &now, UpdatedAt: now,
+			})
+			_ = s.sticky.DeleteByAccount(ctx, credential.ID)
+			s.invalidateCandidates(credential.Provider)
+			return
+		}
+	}
+	s.MarkFreeQuotaExhausted(ctx, credential, 0, 0)
 }
 
 // MarkQuotaStateChanged 在 Billing 探测改变持久化额度状态后立即失效候选快照。
@@ -567,31 +670,49 @@ func (s *Selector) ConsumeQuota(provider account.Provider, accountID uint64, mod
 	if accountID == 0 || mode == "" || mode == "weekly" || amount <= 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
 	for key, snapshot := range s.candidates {
 		if key.provider != provider {
 			continue
 		}
-		var next []account.RoutingCandidate
-		for index := range snapshot.values {
-			candidate := snapshot.values[index]
-			if candidate.Credential.ID != accountID || candidate.QuotaWindow == nil || candidate.QuotaWindow.Mode != mode {
-				continue
-			}
-			if next == nil {
-				next = append([]account.RoutingCandidate(nil), snapshot.values...)
-			}
-			window := *next[index].QuotaWindow
-			window.Remaining = max(0, window.Remaining-amount)
-			window.UpdatedAt = time.Now().UTC()
-			next[index].QuotaWindow = &window
-			break
+		index, found := snapshot.byAccount[accountID]
+		if !found || index >= len(snapshot.values) {
+			continue
 		}
-		if next != nil {
-			snapshot.values = next
-			s.candidates[key] = snapshot
+		candidate := snapshot.values[index]
+		if candidate.QuotaWindow == nil || candidate.QuotaWindow.Mode != mode {
+			continue
 		}
+		next := append([]account.RoutingCandidate(nil), snapshot.values...)
+		window := *next[index].QuotaWindow
+		window.Remaining = max(0, window.Remaining-amount)
+		window.UpdatedAt = time.Now().UTC()
+		next[index].QuotaWindow = &window
+		snapshot.values = next
+		s.candidates[key] = snapshot
+	}
+	for key, snapshot := range s.routingBases {
+		if key.provider != provider {
+			continue
+		}
+		index := -1
+		for candidateIndex, base := range snapshot.values {
+			if base.Credential.ID == accountID {
+				index = candidateIndex
+				break
+			}
+		}
+		if index < 0 || snapshot.values[index].QuotaWindow == nil || snapshot.values[index].QuotaWindow.Mode != mode {
+			continue
+		}
+		next := append([]account.RoutingAccountBase(nil), snapshot.values...)
+		window := *next[index].QuotaWindow
+		window.Remaining = max(0, window.Remaining-amount)
+		window.UpdatedAt = time.Now().UTC()
+		next[index].QuotaWindow = &window
+		snapshot.values = next
+		s.routingBases[key] = snapshot
 	}
 }
 
@@ -616,30 +737,37 @@ func (s *Selector) MarkFailure(ctx context.Context, credential account.Credentia
 	}
 }
 
-func (s *Selector) loadCandidates(ctx context.Context, provider account.Provider, upstreamModel, quotaMode string, now time.Time) ([]account.RoutingCandidate, error) {
-	key := candidateCacheKey{provider: provider, upstreamModel: upstreamModel, quotaMode: quotaMode}
-	s.mu.Lock()
+func (s *Selector) loadCandidates(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel, quotaMode string, now time.Time) ([]account.RoutingCandidate, error) {
+	if _, ok := s.accounts.(repository.RoutingLayerRepository); ok {
+		return s.loadLayeredCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode, now)
+	}
+	return s.loadCombinedCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode, now)
+}
+
+func (s *Selector) loadCombinedCandidates(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel, quotaMode string, now time.Time) ([]account.RoutingCandidate, error) {
+	key := candidateCacheKey{provider: provider, modelRouteID: modelRouteID, upstreamModel: upstreamModel, quotaMode: quotaMode}
+	s.candidateMu.Lock()
 	if snapshot, ok := s.candidates[key]; ok && now.Before(snapshot.expiresAt) {
-		s.mu.Unlock()
+		s.candidateMu.Unlock()
 		return snapshot.values, nil
 	}
-	s.mu.Unlock()
-	loadKey := string(provider) + "\x00" + upstreamModel + "\x00" + quotaMode
+	s.candidateMu.Unlock()
+	loadKey := fmt.Sprintf("%s\x00%d\x00%s\x00%s", provider, modelRouteID, upstreamModel, quotaMode)
 	loaded, err, _ := s.candidateLoads.Do(loadKey, func() (any, error) {
 		checkTime := time.Now().UTC()
-		s.mu.Lock()
+		s.candidateMu.Lock()
 		if snapshot, ok := s.candidates[key]; ok && checkTime.Before(snapshot.expiresAt) {
-			s.mu.Unlock()
+			s.candidateMu.Unlock()
 			return snapshot.values, nil
 		}
-		s.mu.Unlock()
-		values, err := s.accounts.ListRoutingCandidates(ctx, provider, upstreamModel, quotaMode)
+		s.candidateMu.Unlock()
+		values, err := s.accounts.ListRoutingCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode)
 		if err != nil {
 			return nil, err
 		}
-		s.mu.Lock()
-		s.candidates[key] = candidateSnapshot{values: values, expiresAt: checkTime.Add(candidateCacheTTL)}
-		s.mu.Unlock()
+		s.candidateMu.Lock()
+		s.candidates[key] = newCandidateSnapshot(values, checkTime.Add(candidateCacheTTL))
+		s.candidateMu.Unlock()
 		return values, nil
 	})
 	if err != nil {
@@ -648,14 +776,263 @@ func (s *Selector) loadCandidates(ctx context.Context, provider account.Provider
 	return loaded.([]account.RoutingCandidate), nil
 }
 
-func (s *Selector) invalidateCandidates(provider account.Provider) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Selector) loadLayeredCandidates(ctx context.Context, provider account.Provider, modelRouteID uint64, upstreamModel, quotaMode string, now time.Time) ([]account.RoutingCandidate, error) {
+	key := candidateCacheKey{provider: provider, modelRouteID: modelRouteID, upstreamModel: upstreamModel, quotaMode: quotaMode}
+	s.candidateMu.Lock()
+	if snapshot, ok := s.candidates[key]; ok && now.Before(snapshot.expiresAt) {
+		s.candidateMu.Unlock()
+		return snapshot.values, nil
+	}
+	s.candidateMu.Unlock()
+	loadKey := fmt.Sprintf("assembled\x00%s\x00%d\x00%s\x00%s", provider, modelRouteID, upstreamModel, quotaMode)
+	loaded, err, _ := s.candidateLoads.Do(loadKey, func() (any, error) {
+		checkTime := time.Now().UTC()
+		s.candidateMu.Lock()
+		if snapshot, ok := s.candidates[key]; ok && checkTime.Before(snapshot.expiresAt) {
+			s.candidateMu.Unlock()
+			return snapshot.values, nil
+		}
+		s.candidateMu.Unlock()
+		layered := s.accounts.(repository.RoutingLayerRepository)
+		for attempt := 0; attempt < 4; attempt++ {
+			bases, baseVersion, loadErr := s.loadRoutingBases(ctx, layered, provider, quotaMode, checkTime)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			overlay, overlayVersion, loadErr := s.loadRoutingOverlay(ctx, layered, provider, modelRouteID, upstreamModel, checkTime)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			if !s.routingVersionsStable(provider, baseVersion, overlayVersion) {
+				checkTime = time.Now().UTC()
+				continue
+			}
+			values := assembleRoutingCandidates(provider, bases, overlay)
+			s.candidateMu.Lock()
+			stable := baseVersion == s.routingBaseVersionLocked(provider) && overlayVersion == s.routingOverlayVersionLocked(provider)
+			if stable {
+				s.candidates[key] = newCandidateSnapshot(values, checkTime.Add(candidateCacheTTL))
+			}
+			s.candidateMu.Unlock()
+			if stable {
+				return values, nil
+			}
+			checkTime = time.Now().UTC()
+		}
+		// Sustained account synchronization must not turn cache churn into user-facing
+		// failures. Fall back to the established authoritative combined query.
+		return s.accounts.ListRoutingCandidates(ctx, provider, modelRouteID, upstreamModel, quotaMode)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return loaded.([]account.RoutingCandidate), nil
+}
+
+func (s *Selector) loadRoutingBases(ctx context.Context, layered repository.RoutingLayerRepository, provider account.Provider, quotaMode string, now time.Time) ([]account.RoutingAccountBase, routingLayerVersion, error) {
+	key := routingBaseCacheKey{provider: provider, quotaMode: quotaMode}
+	version := s.routingBaseVersion(provider)
+	s.candidateMu.Lock()
+	if snapshot, ok := s.routingBases[key]; ok && now.Before(snapshot.expiresAt) && snapshot.version == version {
+		values := snapshot.values
+		s.candidateMu.Unlock()
+		return values, version, nil
+	}
+	s.candidateMu.Unlock()
+	loadKey := "base\x00" + string(provider) + "\x00" + quotaMode
+	loaded, err, _ := s.candidateLoads.Do(loadKey, func() (any, error) {
+		checkTime := time.Now().UTC()
+		checkVersion := s.routingBaseVersion(provider)
+		s.candidateMu.Lock()
+		if snapshot, ok := s.routingBases[key]; ok && checkTime.Before(snapshot.expiresAt) && snapshot.version == checkVersion {
+			values := snapshot.values
+			s.candidateMu.Unlock()
+			return routingBaseLoadResult{values: values, version: checkVersion}, nil
+		}
+		s.candidateMu.Unlock()
+		values, loadErr := layered.ListRoutingAccountBases(ctx, provider, quotaMode)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		s.candidateMu.Lock()
+		currentVersion := s.routingBaseVersionLocked(provider)
+		if currentVersion == checkVersion {
+			s.routingBases[key] = routingBaseSnapshot{values: values, version: checkVersion, expiresAt: checkTime.Add(candidateCacheTTL)}
+		}
+		s.candidateMu.Unlock()
+		return routingBaseLoadResult{values: values, version: checkVersion}, nil
+	})
+	if err != nil {
+		return nil, routingLayerVersion{}, err
+	}
+	result := loaded.(routingBaseLoadResult)
+	return result.values, result.version, nil
+}
+
+func (s *Selector) loadRoutingOverlay(ctx context.Context, layered repository.RoutingLayerRepository, provider account.Provider, modelRouteID uint64, upstreamModel string, now time.Time) (account.RoutingOverlaySnapshot, routingLayerVersion, error) {
+	key := routingOverlayCacheKey{provider: provider, modelRouteID: modelRouteID, upstreamModel: upstreamModel}
+	version := s.routingOverlayVersion(provider)
+	s.candidateMu.Lock()
+	if snapshot, ok := s.routingOverlays[key]; ok && now.Before(snapshot.expiresAt) && snapshot.version == version {
+		value := snapshot.value
+		s.candidateMu.Unlock()
+		return value, version, nil
+	}
+	s.candidateMu.Unlock()
+	loadKey := fmt.Sprintf("overlay\x00%s\x00%d\x00%s", provider, modelRouteID, upstreamModel)
+	loaded, err, _ := s.candidateLoads.Do(loadKey, func() (any, error) {
+		checkTime := time.Now().UTC()
+		checkVersion := s.routingOverlayVersion(provider)
+		s.candidateMu.Lock()
+		if snapshot, ok := s.routingOverlays[key]; ok && checkTime.Before(snapshot.expiresAt) && snapshot.version == checkVersion {
+			value := snapshot.value
+			s.candidateMu.Unlock()
+			return routingOverlayLoadResult{value: value, version: checkVersion}, nil
+		}
+		s.candidateMu.Unlock()
+		value, loadErr := layered.ListRoutingAccountOverlays(ctx, provider, modelRouteID, upstreamModel)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		s.candidateMu.Lock()
+		currentVersion := s.routingOverlayVersionLocked(provider)
+		if currentVersion == checkVersion {
+			s.routingOverlays[key] = routingOverlaySnapshot{value: value, version: checkVersion, expiresAt: checkTime.Add(candidateCacheTTL)}
+		}
+		s.candidateMu.Unlock()
+		return routingOverlayLoadResult{value: value, version: checkVersion}, nil
+	})
+	if err != nil {
+		return account.RoutingOverlaySnapshot{}, routingLayerVersion{}, err
+	}
+	result := loaded.(routingOverlayLoadResult)
+	return result.value, result.version, nil
+}
+
+func (s *Selector) routingBaseVersion(provider account.Provider) routingLayerVersion {
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
+	return s.routingBaseVersionLocked(provider)
+}
+
+func (s *Selector) routingBaseVersionLocked(provider account.Provider) routingLayerVersion {
+	return routingLayerVersion{global: s.baseGlobalVersion, provider: s.baseProviderVersion[provider]}
+}
+
+func (s *Selector) routingOverlayVersion(provider account.Provider) routingLayerVersion {
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
+	return s.routingOverlayVersionLocked(provider)
+}
+
+func (s *Selector) routingOverlayVersionLocked(provider account.Provider) routingLayerVersion {
+	return routingLayerVersion{global: s.overlayGlobalVersion, provider: s.overlayProviderVersion[provider]}
+}
+
+func (s *Selector) routingVersionsStable(provider account.Provider, base, overlay routingLayerVersion) bool {
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
+	return base == s.routingBaseVersionLocked(provider) && overlay == s.routingOverlayVersionLocked(provider)
+}
+
+// ApplyInvalidation advances local layer generations before any remote publish.
+func (s *Selector) ApplyInvalidation(event repository.InvalidationEvent) {
+	if !event.Valid() {
+		return
+	}
+	s.candidateMu.Lock()
+	base := event.Layer() == repository.InvalidationLayerBase
+	overlay := event.Layer() == repository.InvalidationLayerOverlay || event.Layer() == repository.InvalidationLayerRoute
+	if base {
+		if event.Provider == "" {
+			s.baseGlobalVersion++
+			clearRoutingBases(s.routingBases, "")
+		} else {
+			s.baseProviderVersion[event.Provider]++
+			clearRoutingBases(s.routingBases, event.Provider)
+		}
+	}
+	if overlay {
+		if event.Provider == "" {
+			s.overlayGlobalVersion++
+			clearRoutingOverlays(s.routingOverlays, "")
+		} else {
+			s.overlayProviderVersion[event.Provider]++
+			clearRoutingOverlays(s.routingOverlays, event.Provider)
+		}
+	}
 	for key := range s.candidates {
-		if key.provider == provider {
+		if event.Provider == "" || key.provider == event.Provider {
 			delete(s.candidates, key)
 		}
 	}
+	s.candidateMu.Unlock()
+}
+
+func clearRoutingBases(values map[routingBaseCacheKey]routingBaseSnapshot, provider account.Provider) {
+	for key := range values {
+		if provider == "" || key.provider == provider {
+			delete(values, key)
+		}
+	}
+}
+
+func clearRoutingOverlays(values map[routingOverlayCacheKey]routingOverlaySnapshot, provider account.Provider) {
+	for key := range values {
+		if provider == "" || key.provider == provider {
+			delete(values, key)
+		}
+	}
+}
+
+type routingBaseLoadResult struct {
+	values  []account.RoutingAccountBase
+	version routingLayerVersion
+}
+
+type routingOverlayLoadResult struct {
+	value   account.RoutingOverlaySnapshot
+	version routingLayerVersion
+}
+
+func assembleRoutingCandidates(provider account.Provider, bases []account.RoutingAccountBase, overlay account.RoutingOverlaySnapshot) []account.RoutingCandidate {
+	byAccount := make(map[uint64]account.RoutingAccountOverlay, len(overlay.Values))
+	for _, value := range overlay.Values {
+		byAccount[value.AccountID] = value
+	}
+	sharedSuperBuildModel := false
+	if provider == account.ProviderBuild && !overlay.HasBindings {
+		for _, base := range bases {
+			value, exists := byAccount[base.Credential.ID]
+			if exists && value.SupportsModel && account.IsBuildSuper(base.Credential, base.Billing) {
+				sharedSuperBuildModel = true
+				break
+			}
+		}
+	}
+	result := make([]account.RoutingCandidate, 0, len(bases))
+	for _, base := range bases {
+		overlayValue := byAccount[base.Credential.ID]
+		if overlay.HasBindings && !overlayValue.Bound {
+			continue
+		}
+		known, supports := overlayValue.ModelCapabilityKnown, overlayValue.SupportsModel
+		if overlay.HasBindings {
+			known, supports = true, true
+		} else if sharedSuperBuildModel && account.IsBuildSuper(base.Credential, base.Billing) {
+			known, supports = true, true
+		}
+		result = append(result, account.RoutingCandidate{
+			Credential: base.Credential, Billing: base.Billing, QuotaWindow: base.QuotaWindow, QuotaRecovery: base.QuotaRecovery,
+			ModelQuotaBlock: overlayValue.ModelQuotaBlock, ModelCapabilityKnown: known, SupportsModel: supports,
+		})
+	}
+	return result
+}
+
+func (s *Selector) invalidateCandidates(provider account.Provider) {
+	s.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationAccountStateChanged, Provider: provider})
+	s.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationAccountCapabilityChanged, Provider: provider})
 }
 
 func (s *Selector) claimAccountSlot(ctx context.Context, value account.Credential) (*accountLease, error) {
@@ -670,9 +1047,9 @@ func (s *Selector) claimAccountSlot(ctx context.Context, value account.Credentia
 	if !acquired {
 		return nil, nil
 	}
-	s.mu.Lock()
+	s.selectionMu.Lock()
 	s.lastSelectedAt[value.ID] = time.Now().UTC()
-	s.mu.Unlock()
+	s.selectionMu.Unlock()
 	return &accountLease{Credential: value, release: func() {
 		release()
 		s.announceLeaseReturn()

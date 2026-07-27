@@ -81,6 +81,8 @@ export type AccountDTO = {
   buildSuperEntitled: boolean;
   buildRouteMode: BuildRouteMode;
   buildBotFlagged: boolean;
+  egressNodeId?: string;
+  egressAssignmentMode?: "manual" | "auto";
   modelSyncFailed?: boolean;
   refreshDueAt?: string;
   lastRefreshAt?: string;
@@ -180,6 +182,7 @@ const accountValidator = hasShape({
   webTierSyncedAt: isOptional(isString), nsfwEnabledAt: isOptional(isString), termsAcceptedAt: isOptional(isString), name: isString, email: isOptional(isString), userId: isOptional(isString), teamId: isOptional(isString),
   enabled: isBoolean, authStatus: isOneOf("active", "reauthRequired"), expiresAt: isOptional(isString), refreshable: isBoolean, cloudflareCookieConfigured: isBoolean,
   buildSuperEntitled: isBoolean, buildRouteMode: isOneOf("auto", "build", "xai"), buildBotFlagged: isBoolean, modelSyncFailed: isOptional(isBoolean), refreshDueAt: isOptional(isString), lastRefreshAt: isOptional(isString), refreshFailureCount: isNumber,
+  egressNodeId: isOptional(isString), egressAssignmentMode: isOptional(isOneOf("manual", "auto")),
   lastRefreshErrorCode: isOptional(isString), priority: isNumber, maxConcurrent: isNumber, minimumRemaining: isNumber,
   failureCount: isNumber, cooldownUntil: isOptional(isString), lastError: isOptional(isString), lastUsedAt: isOptional(isString),
   linkedAccountId: isOptional(isString), linkedAccountName: isOptional(isString), linkedProvider: isOptional(isOneOf("grok_build", "grok_web")), linkedAccounts: isOptional(isArrayOf(linkedAccountValidator)),
@@ -208,8 +211,11 @@ type ListAccountsInput = {
   search?: string;
   type?: string;
   status?: string;
+  egress?: string;
   renewal?: string;
   risk?: string;
+  agreement?: string;
+  association?: string;
   provider: AccountProvider;
   sortBy?: string;
   sortOrder?: SortOrder;
@@ -220,8 +226,11 @@ export function listAccounts(input: ListAccountsInput): Promise<PaginatedDTO<Acc
   if (input.search) query.set("search", input.search);
   if (input.type) query.set("type", input.type);
   if (input.status) query.set("status", input.status);
+  if (input.egress) query.set("egress", input.egress);
   if (input.renewal) query.set("renewal", input.renewal);
   if (input.risk) query.set("risk", input.risk);
+  if (input.agreement) query.set("agreement", input.agreement);
+  if (input.association) query.set("association", input.association);
   if (input.sortBy && input.sortOrder) {
     query.set("sortBy", input.sortBy);
     query.set("sortOrder", input.sortOrder);
@@ -238,8 +247,49 @@ export function updateAccount(id: string, input: AccountUpdateInput): Promise<Ac
   return apiRequest(`/api/admin/v1/accounts/${id}`, { method: "PATCH", body: input }, decodeAccount);
 }
 
-export function deleteAccount(id: string): Promise<{ deleted: boolean }> {
+export type LinkedDeleteTarget = AccountProvider;
+
+export type AccountDeletionPreviewDTO = {
+  rootCount: number;
+  linkedByProvider: Partial<Record<AccountProvider, number>>;
+  total: number;
+};
+
+export type AccountDeleteResultDTO = {
+  deleted: number;
+  rootsDeleted?: number;
+  linkedDeleted?: number;
+  // Batch paths skip whole groups that still have active media jobs.
+  skipped?: number;
+  deletedByProvider?: Partial<Record<AccountProvider, number>>;
+};
+
+export function deleteAccount(id: string, input?: { provider?: AccountProvider; linkedDeleteTargets?: LinkedDeleteTarget[] }): Promise<AccountDeleteResultDTO | { deleted: boolean }> {
+  if (input?.linkedDeleteTargets?.length) {
+    return apiRequest(
+      `/api/admin/v1/accounts/${id}`,
+      { method: "DELETE", body: { provider: input.provider, linkedDeleteTargets: input.linkedDeleteTargets } },
+      createObjectDecoder("account delete", {
+        deleted: isNumber,
+        rootsDeleted: isOptional(isNumber),
+        linkedDeleted: isOptional(isNumber),
+        deletedByProvider: isOptional(isRecordOf(isNumber)),
+      }),
+    );
+  }
   return apiRequest(`/api/admin/v1/accounts/${id}`, { method: "DELETE" }, decodeBooleanResult<{ deleted: boolean }>("deleted"));
+}
+
+export function previewAccountDeletion(ids: string[], provider: AccountProvider, linkedDeleteTargets: LinkedDeleteTarget[] = []): Promise<AccountDeletionPreviewDTO> {
+  return apiRequest(
+    "/api/admin/v1/accounts/deletion-preview",
+    { method: "POST", body: { ids, provider, linkedDeleteTargets } },
+    createObjectDecoder("account deletion preview", {
+      rootCount: isNumber,
+      linkedByProvider: isRecordOf(isNumber),
+      total: isNumber,
+    }),
+  );
 }
 
 export function refreshAccountBilling(id: string): Promise<BillingDTO> {
@@ -455,16 +505,87 @@ export function refreshAccountsQuota(ids: string[], provider: AccountProvider): 
   return apiRequest("/api/admin/v1/accounts/batch/refresh-quotas", { method: "POST", body: { ids, provider } }, createObjectDecoder("account batch", { succeeded: isNumber, failed: isNumber }));
 }
 
+export function resetAccountsQuota(ids: string[], provider: AccountProvider): Promise<{ reset: number }> {
+  return apiRequest("/api/admin/v1/accounts/batch/reset-quota", { method: "POST", body: { ids, provider } }, decodeCountResult<{ reset: number }>("reset"));
+}
+
+export function resetAllAccountQuota(): Promise<{ reset: number }> {
+  return apiRequest("/api/admin/v1/accounts/reset-quota", { method: "POST" }, decodeCountResult<{ reset: number }>("reset"));
+}
+
 export function refreshAccountsTokens(ids: string[], provider: AccountProvider): Promise<AccountTokenRefreshResultDTO> {
   return apiRequest("/api/admin/v1/accounts/batch/refresh-tokens", { method: "POST", body: { ids, provider } }, createObjectDecoder("account token refresh batch", { succeeded: isNumber, failed: isNumber, skipped: isNumber }));
 }
 
-export function cleanupAccounts(provider: AccountProvider, statuses: AccountCleanupStatus[]): Promise<{ deleted: number }> {
-  return apiRequest("/api/admin/v1/accounts/cleanup", { method: "POST", body: { provider, statuses } }, decodeCountResult<{ deleted: number }>("deleted"));
+export type CleanupResultDTO = {
+  deleted: number;
+  rootsDeleted?: number;
+  linkedDeleted?: number;
+  skipped?: number;
+  deletedByProvider?: Partial<Record<AccountProvider, number>>;
+};
+
+export type CleanupPreviewDTO = {
+  rootsByStatus: Partial<Record<AccountCleanupStatus, number>>;
+  rootCount: number;
+  linkedByProvider: Partial<Record<AccountProvider, number>>;
+  total: number;
+};
+
+export function cleanupAccounts(provider: AccountProvider, statuses: AccountCleanupStatus[], linkedDeleteTargets: LinkedDeleteTarget[] = []): Promise<CleanupResultDTO> {
+  return apiRequest(
+    "/api/admin/v1/accounts/cleanup",
+    {
+      method: "POST",
+      body: {
+        provider,
+        statuses,
+        ...(linkedDeleteTargets.length ? { linkedDeleteTargets } : {}),
+      },
+    },
+    createObjectDecoder("account cleanup", {
+      deleted: isNumber,
+      rootsDeleted: isOptional(isNumber),
+      linkedDeleted: isOptional(isNumber),
+      skipped: isOptional(isNumber),
+      deletedByProvider: isOptional(isRecordOf(isNumber)),
+    }),
+  );
 }
 
-export function deleteAccounts(ids: string[], provider: AccountProvider): Promise<{ deleted: number }> {
-  return apiRequest("/api/admin/v1/accounts", { method: "DELETE", body: { ids, provider } }, decodeCountResult<{ deleted: number }>("deleted"));
+export function previewCleanup(provider: AccountProvider, statuses: AccountCleanupStatus[], linkedDeleteTargets: LinkedDeleteTarget[] = []): Promise<CleanupPreviewDTO> {
+  return apiRequest(
+    "/api/admin/v1/accounts/cleanup-preview",
+    { method: "POST", body: { provider, statuses, ...(linkedDeleteTargets.length ? { linkedDeleteTargets } : {}) } },
+    createObjectDecoder("account cleanup preview", {
+      rootsByStatus: isRecordOf(isNumber),
+      rootCount: isNumber,
+      linkedByProvider: isRecordOf(isNumber),
+      total: isNumber,
+    }),
+  );
+}
+
+export function deleteAccounts(ids: string[], provider: AccountProvider, linkedDeleteTargets: LinkedDeleteTarget[] = []): Promise<AccountDeleteResultDTO> {
+  // Batch delete must forward linkedDeleteTargets; omitting them falls back to root-only deletion.
+  return apiRequest(
+    "/api/admin/v1/accounts",
+    {
+      method: "DELETE",
+      body: {
+        ids,
+        provider,
+        ...(linkedDeleteTargets.length ? { linkedDeleteTargets } : {}),
+      },
+    },
+    createObjectDecoder("account batch delete", {
+      deleted: isNumber,
+      rootsDeleted: isOptional(isNumber),
+      linkedDeleted: isOptional(isNumber),
+      skipped: isOptional(isNumber),
+      deletedByProvider: isOptional(isRecordOf(isNumber)),
+    }),
+  );
 }
 
 export function startDeviceAuthorization(): Promise<DeviceSessionDTO> {
