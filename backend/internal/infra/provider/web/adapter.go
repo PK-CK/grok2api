@@ -24,6 +24,8 @@ type Config struct {
 	VideoTimeoutSeconds int
 	MaxInputImageBytes  int64
 	AllowNSFW           bool
+	// BuildClientVersion 用于 SSO 换取 Build 凭据时声明与 Grok Build 客户端一致的版本。
+	BuildClientVersion string
 }
 
 type Adapter struct {

@@ -23,13 +23,18 @@ import (
 
 const (
 	ssoBuildClientID = "b1a00492-073a-47ea-816f-4c329264a828"
-	ssoBuildScope    = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write"
-	ssoAccountsURL   = "https://accounts.x.ai/"
-	ssoDeviceURL     = "https://auth.x.ai/oauth2/device/code"
-	ssoVerifyURL     = "https://auth.x.ai/oauth2/device/verify"
-	ssoApproveURL    = "https://auth.x.ai/oauth2/device/approve"
-	ssoTokenURL      = "https://auth.x.ai/oauth2/token"
-	maxAuthBody      = 2 << 20
+	// ssoBuildScope 与 Grok Build 客户端保持一致；缺少 workspaces 权限时上游可能拒绝授权。
+	ssoBuildScope  = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write"
+	ssoAccountsURL = "https://accounts.x.ai/"
+	ssoDeviceURL   = "https://auth.x.ai/oauth2/device/code"
+	ssoVerifyURL   = "https://auth.x.ai/oauth2/device/verify"
+	ssoApproveURL  = "https://auth.x.ai/oauth2/device/approve"
+	ssoTokenURL    = "https://auth.x.ai/oauth2/token"
+	maxAuthBody    = 2 << 20
+	// ssoBuildReferrer 与 ssoBuildSurface 复刻 Grok Build 客户端在设备流中声明的来源，
+	// 上游据此识别调用方，缺失时授权可能被判定为非法客户端。
+	ssoBuildReferrer = "grok-build"
+	ssoBuildSurface  = "ui"
 	// ssoBuildAffinityPrefix 隔离外部传入的出口粘滞键，使其不与账号自身身份空间冲突。
 	ssoBuildAffinityPrefix = "sso-build-ext:"
 )
@@ -42,6 +47,18 @@ type ssoBuildFlow struct {
 	client    ssoBuildHTTPClient
 	userAgent string
 	cookies   map[string]string
+	// buildClientVersion 为空时不声明版本，避免伪造出一个上游不认识的值。
+	buildClientVersion string
+}
+
+// applyDeviceHeaders 让设备流请求携带与 Grok Build 客户端一致的标识。
+// 仅用于直接对 auth.x.ai 的设备码与令牌请求；模拟浏览器的同意页步骤不得携带，
+// 否则请求特征会自相矛盾。
+func (f *ssoBuildFlow) applyDeviceHeaders(req *http.Request) {
+	if f.buildClientVersion != "" {
+		req.Header.Set("x-grok-client-version", f.buildClientVersion)
+	}
+	req.Header.Set("x-grok-client-surface", ssoBuildSurface)
 }
 
 // ExchangeSSOForBuild 在不依赖已入库账号的前提下完成 xAI Device OAuth，返回 Build 令牌。
@@ -99,7 +116,10 @@ func (a *Adapter) exchangeWithLease(ctx context.Context, lease *infraegress.Leas
 			cookies[key] = value
 		}
 	}
-	flow := &ssoBuildFlow{client: lease, userAgent: lease.UserAgent, cookies: cookies}
+	flow := &ssoBuildFlow{
+		client: lease, userAgent: lease.UserAgent, cookies: cookies,
+		buildClientVersion: strings.TrimSpace(a.config().BuildClientVersion),
+	}
 	result, err := flow.exchange(requestCtx, name)
 	if err != nil {
 		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, conversionStatus(err), err)
@@ -138,7 +158,7 @@ func parseCookieHeader(value string) map[string]string {
 }
 
 func (f *ssoBuildFlow) exchange(ctx context.Context, fallbackName string) (provider.BuildExchangeResult, error) {
-	status, finalURL, _, err := f.do(ctx, http.MethodGet, ssoAccountsURL, nil)
+	status, finalURL, _, err := f.do(ctx, http.MethodGet, ssoAccountsURL, nil, false)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
 	}
@@ -149,8 +169,8 @@ func (f *ssoBuildFlow) exchange(ctx context.Context, fallbackName string) (provi
 		return provider.BuildExchangeResult{}, fmt.Errorf("校验 Grok Web SSO 失败: %w", conversionHTTPError{status: status})
 	}
 
-	form := url.Values{"client_id": {ssoBuildClientID}, "scope": {ssoBuildScope}}
-	status, _, body, err := f.do(ctx, http.MethodPost, ssoDeviceURL, form)
+	form := url.Values{"client_id": {ssoBuildClientID}, "scope": {ssoBuildScope}, "referrer": {ssoBuildReferrer}}
+	status, _, body, err := f.do(ctx, http.MethodPost, ssoDeviceURL, form, true)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
 	}
@@ -177,14 +197,14 @@ func (f *ssoBuildFlow) exchange(ctx context.Context, fallbackName string) (provi
 		device.ExpiresIn = 1800
 	}
 
-	status, finalURL, _, err = f.do(ctx, http.MethodGet, device.VerificationURIComplete, nil)
+	status, finalURL, _, err = f.do(ctx, http.MethodGet, device.VerificationURIComplete, nil, false)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
 	}
 	if status < 200 || status >= 400 {
 		return provider.BuildExchangeResult{}, fmt.Errorf("打开 Device Flow 验证页失败: %w", conversionHTTPError{status: status})
 	}
-	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoVerifyURL, url.Values{"user_code": {device.UserCode}})
+	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoVerifyURL, url.Values{"user_code": {device.UserCode}}, false)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
 	}
@@ -196,7 +216,7 @@ func (f *ssoBuildFlow) exchange(ctx context.Context, fallbackName string) (provi
 	}
 	status, finalURL, _, err = f.do(ctx, http.MethodPost, ssoApproveURL, url.Values{
 		"user_code": {device.UserCode}, "action": {"allow"}, "principal_type": {"User"}, "principal_id": {""},
-	})
+	}, false)
 	if err != nil {
 		return provider.BuildExchangeResult{}, err
 	}
@@ -249,7 +269,7 @@ func (f *ssoBuildFlow) pollToken(ctx context.Context, deviceCode string, interva
 		}
 		status, _, body, err := f.do(ctx, http.MethodPost, ssoTokenURL, url.Values{
 			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"}, "client_id": {ssoBuildClientID}, "device_code": {deviceCode},
-		})
+		}, true)
 		if err != nil {
 			return ssoBuildToken{}, err
 		}
@@ -288,7 +308,9 @@ func (f *ssoBuildFlow) pollToken(ctx context.Context, deviceCode string, interva
 	return ssoBuildToken{}, fmt.Errorf("xAI Device Flow 轮询超时")
 }
 
-func (f *ssoBuildFlow) do(ctx context.Context, method, endpoint string, form url.Values) (int, string, []byte, error) {
+// do 发起一次 xAI 请求并跟随受信重定向。deviceFlow 为真时附加 Grok Build 客户端标识，
+// 仅设备码与令牌两步应当置真。
+func (f *ssoBuildFlow) do(ctx context.Context, method, endpoint string, form url.Values, deviceFlow bool) (int, string, []byte, error) {
 	if !safeXAIURL(endpoint) {
 		return 0, "", nil, fmt.Errorf("xAI OAuth URL 不安全")
 	}
@@ -308,6 +330,9 @@ func (f *ssoBuildFlow) do(ctx context.Context, method, endpoint string, form url
 		request.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 		request.Header.Set("User-Agent", f.userAgent)
 		request.Header.Set("Cookie", f.cookieHeader())
+		if deviceFlow {
+			f.applyDeviceHeaders(request)
+		}
 		if currentForm != nil {
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}

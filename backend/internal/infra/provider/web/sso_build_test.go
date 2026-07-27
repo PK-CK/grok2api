@@ -30,7 +30,7 @@ func TestSSOBuildFlowFollowsOnlyTrustedXAIHTTPSRedirects(t *testing.T) {
 		{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok"))},
 	}}
 	flow := &ssoBuildFlow{client: client, userAgent: "test-agent", cookies: map[string]string{"sso": "secret"}}
-	status, finalURL, body, err := flow.do(context.Background(), http.MethodGet, ssoAccountsURL, nil)
+	status, finalURL, body, err := flow.do(context.Background(), http.MethodGet, ssoAccountsURL, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +47,41 @@ func TestSSOBuildFlowFollowsOnlyTrustedXAIHTTPSRedirects(t *testing.T) {
 
 	unsafe := &scriptedSSOClient{responses: []*http.Response{{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://example.com/steal"}}, Body: io.NopCloser(strings.NewReader(""))}}}
 	flow = &ssoBuildFlow{client: unsafe, userAgent: "test-agent", cookies: map[string]string{"sso": "secret"}}
-	if _, _, _, err := flow.do(context.Background(), http.MethodGet, ssoAccountsURL, nil); err == nil {
+	if _, _, _, err := flow.do(context.Background(), http.MethodGet, ssoAccountsURL, nil, false); err == nil {
 		t.Fatal("unsafe redirect was accepted")
+	}
+}
+
+func TestDeviceHeadersOnlyOnDeviceFlowRequests(t *testing.T) {
+	okResponse := func() *http.Response {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}
+	}
+	newFlow := func(client *scriptedSSOClient, version string) *ssoBuildFlow {
+		return &ssoBuildFlow{client: client, userAgent: "ua", cookies: map[string]string{"sso": "s"}, buildClientVersion: version}
+	}
+
+	device := &scriptedSSOClient{responses: []*http.Response{okResponse()}}
+	if _, _, _, err := newFlow(device, "0.2.111").do(context.Background(), http.MethodPost, ssoDeviceURL, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if header := device.requests[0].Header; header.Get("x-grok-client-version") != "0.2.111" || header.Get("x-grok-client-surface") != ssoBuildSurface {
+		t.Fatalf("device flow headers missing: %#v", header)
+	}
+
+	browser := &scriptedSSOClient{responses: []*http.Response{okResponse()}}
+	if _, _, _, err := newFlow(browser, "0.2.111").do(context.Background(), http.MethodGet, ssoAccountsURL, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if header := browser.requests[0].Header; header.Get("x-grok-client-version") != "" || header.Get("x-grok-client-surface") != "" {
+		t.Fatalf("browser step must not send device headers: %#v", header)
+	}
+
+	blank := &scriptedSSOClient{responses: []*http.Response{okResponse()}}
+	if _, _, _, err := newFlow(blank, "").do(context.Background(), http.MethodPost, ssoDeviceURL, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, declared := blank.requests[0].Header["X-Grok-Client-Version"]; declared {
+		t.Fatal("empty version must not be declared")
 	}
 }
 
